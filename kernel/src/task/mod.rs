@@ -21,7 +21,10 @@ use crate::sync::{LazyBrRwLock, SpinLock};
 use signal::SigInfo;
 use wait::WaitQueue;
 
-pub const KSTACK_ORDER: usize = 2;
+#[cfg(feature = "nvidia")]
+pub const KSTACK_ORDER: usize = 4; // 64 KiB kernel stack for nv-kernel.o / nv-modeset-kernel.o RM/KMS call depth
+#[cfg(not(feature = "nvidia"))]
+pub const KSTACK_ORDER: usize = 2; // 16 KiB kernel stack
 pub const KSTACK_SIZE: u64 = 4096 << KSTACK_ORDER;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -269,6 +272,8 @@ impl Task {
         core::mem::replace(&mut *g, f)
     }
     pub fn cwd(&self) -> (Arc<dyn Inode>, Vec<u8>) { let f = self.fs.lock().clone(); let g = f.lock(); (g.cwd.clone(), g.cwd_path.clone()) }
+    #[inline]
+    pub fn cwd_inode(&self) -> Arc<dyn Inode> { let f = self.fs.lock().clone(); let g = f.lock(); g.cwd.clone() }
     pub fn umask(&self) -> u32 { self.fs.lock().lock().umask }
     pub fn pid(&self) -> i32 { self.proc.pid }
     /// Accumulated CPU runtime of this thread in nanoseconds (excludes sleep).

@@ -18,10 +18,34 @@ pub struct BootInfo {
     pub nram: usize,
     pub acpi: [(u64, u64); 32],
     pub nacpi: usize,
+    /// Every memory-map range below 4 GiB, of any type: PCI resource
+    /// assignment must avoid them all, as Linux's arch_remove_reservations does.
+    pub low: [(u64, u64); 64],
+    pub nlow: usize,
     pub initrd: (u64, u64),
     pub cmdline: &'static str,
     pub rsdp: u64,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RawMemEntry {
+    pub addr: u64,
+    pub size: u64,
+    pub typ: u32,
+    pub rsvd: u32,
+}
+
+static mut RAW_MEMMAP: [RawMemEntry; 128] = [RawMemEntry { addr: 0, size: 0, typ: 0, rsvd: 0 }; 128];
+static mut RAW_MEMMAP_LEN: usize = 0;
+static mut RAW_RSDP: u64 = 0;
+
+/// Raw E820 memory map received at boot (preserved for `kexec` handoff).
+pub fn raw_memmap() -> &'static [RawMemEntry] {
+    unsafe { core::slice::from_raw_parts(core::ptr::addr_of!(RAW_MEMMAP) as *const RawMemEntry, RAW_MEMMAP_LEN) }
+}
+/// ACPI RSDP physical address received at boot (preserved for `kexec` handoff).
+pub fn raw_rsdp() -> u64 { unsafe { RAW_RSDP } }
 
 /// Static copy of kernel command line so `frame::init` can never overwrite it on UEFI.
 static mut CMDLINE_BUF: [u8; 4096] = [0; 4096];
@@ -34,6 +58,8 @@ pub fn parse_pvh(pa: u64) -> BootInfo {
         nram: 0,
         acpi: [(0, 0); 32],
         nacpi: 0,
+        low: [(0, 0); 64],
+        nlow: 0,
         initrd: (0, 0),
         cmdline: "",
         rsdp: if si.rsdp_paddr != 0 { si.rsdp_paddr } else { scan_rsdp() },
@@ -57,9 +83,21 @@ pub fn parse_pvh(pa: u64) -> BootInfo {
     let mut reserved = [(0u64, 0x10_0000u64), (ks, ke), (0, 0)];
     if bi.initrd.1 != 0 { reserved[2] = (bi.initrd.0 & !0xfff, (bi.initrd.0 + bi.initrd.1 + 0xfff) & !0xfff); }
     let ents = unsafe { core::slice::from_raw_parts(p2v(si.memmap_paddr) as *const MemEntry, si.memmap_entries as usize) };
+    unsafe {
+        RAW_RSDP = bi.rsdp;
+        let copy_n = ents.len().min(128);
+        for i in 0..copy_n {
+            RAW_MEMMAP[i] = RawMemEntry { addr: ents[i].addr, size: ents[i].size, typ: ents[i].typ, rsvd: 0 };
+        }
+        RAW_MEMMAP_LEN = copy_n;
+    }
     for e in ents {
         if e.size == 0 { continue }
         let end = e.addr.saturating_add(e.size);
+        if e.addr < 1 << 32 && bi.nlow < bi.low.len() {
+            bi.low[bi.nlow] = (e.addr, end.min(1 << 32));
+            bi.nlow += 1;
+        }
         if e.typ == 3 || e.typ == 4 {
             // ACPI Reclaimable / ACPI NVS: remember so paging maps them for MADT/MCFG reads.
             if bi.nacpi < bi.acpi.len() {

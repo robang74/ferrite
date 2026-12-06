@@ -129,7 +129,7 @@ impl Inode for FbState {
     fn seekable(&self) -> bool { true }
     fn mmio_page(&self, idx: u64) -> Option<(u64, bool)> {
         let off = idx.checked_mul(4096)?;
-        if (off as usize) < self.size {
+        if (off as usize) < self.size && !DETACHED.load(Ordering::Acquire) {
             // Graphical compositor mmap'ing /dev/fb0 -> pause text fbcon cleanly.
             FBCON_ACTIVE.store(false, Ordering::Release);
             Some((self.phys + off, true)) // PAT write-combining
@@ -138,6 +138,7 @@ impl Inode for FbState {
         }
     }
     fn read_at(&self, off: u64, buf: &mut IoBuf, _file: Option<&File>) -> KResult<usize> {
+        if DETACHED.load(Ordering::Acquire) { return Err(ENXIO) }
         let off = off as usize;
         if off >= self.size { return Ok(0) }
         let n = buf.len().min(self.size - off);
@@ -146,6 +147,7 @@ impl Inode for FbState {
         Ok(n)
     }
     fn write_at(&self, off: u64, src: &IoSrc, _file: Option<&File>) -> KResult<usize> {
+        if DETACHED.load(Ordering::Acquire) { return Err(ENXIO) }
         let off = off as usize;
         if off >= self.size { return Ok(0) }
         let n = src.len().min(self.size - off);
@@ -212,6 +214,32 @@ impl Inode for FbState {
     fn as_any(&self) -> &dyn Any { self }
 }
 
+/// The firmware framebuffer for a DRM driver to present into:
+/// (kernel virtual address, width, height, stride in bytes), XRGB8888.
+pub fn scanout() -> Option<(u64, u32, u32, u32)> {
+    if DETACHED.load(Ordering::Acquire) { return None }
+    FB.try_get().map(|f| (f.va, f.width, f.height, f.stride_bytes))
+}
+
+/// A GPU driver is about to take over the device under the firmware
+/// framebuffer (on NVIDIA, GSP-RM reprograms BAR1), so the memory stops being
+/// a screen and writes to it could land in the driver's memory: drop fbcon for
+/// good (console text, KD_TEXT and the panic banner all go through it), and
+/// refuse /dev/fb0 maps and DRM presents from here on.
+pub fn detach() {
+    DETACHED.store(true, Ordering::Release);
+    FBCON_ACTIVE.store(false, Ordering::Release);
+    *FBCON.lock() = None;
+}
+
+/// /sys/class/graphics/fb0/virtual_size ("W,H"), as on Linux.
+pub fn sysfs() {
+    if let Some(f) = FB.try_get() {
+        let d = crate::sysfs::mkdirs("class/graphics/fb0");
+        crate::sysfs::put_file(&d, b"virtual_size", alloc::format!("{},{}\n", f.width, f.height).as_bytes());
+    }
+}
+
 // ---- Full VT102 / `TERM=linux` framebuffer console (`fbcon`) ----
 const FBC_BG: u32 = 0x0011_111b; // Catppuccin Mocha Crust
 const FBC_FG: u32 = 0x00cd_d6f4; // Catppuccin Mocha Text
@@ -248,6 +276,8 @@ impl Cell {
 }
 
 static FBCON_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Set once a GPU driver takes over the device the framebuffer lives on.
+static DETACHED: AtomicBool = AtomicBool::new(false);
 static FBCON: SpinLock<Option<Box<FbCon>>> = SpinLock::new(None);
 
 struct FbCon {
@@ -765,6 +795,24 @@ pub fn fbcon_write(bytes: &[u8]) {
     if let Some((r, c)) = dsr {
         let rep = format!("\x1b[{};{}R", r, c);
         crate::tty::console_feed_bytes(rep.as_bytes());
+    }
+}
+
+/// KDGETMODE: graphics while fbcon exists but is paused.
+pub fn fbcon_graphics() -> bool { FBCON.lock().is_some() && !fbcon_active() }
+
+/// KDSETMODE on the console: KD_GRAPHICS (`text == false`) stops fbcon drawing
+/// so a client owns /dev/fb0; KD_TEXT resumes it and repaints the screen from
+/// its cell buffer. No-op when fbcon is off (no `console=tty0`/`fbcon`).
+pub fn fbcon_set_text(text: bool) {
+    let con = FBCON.lock();
+    let Some(c) = con.as_ref() else { return };
+    if text {
+        FBCON_ACTIVE.store(true, Ordering::Release);
+        c.clear_vram(FBC_BG); // the graphics client drew the margins too
+        c.redraw_rows(0, c.rows - 1);
+    } else {
+        FBCON_ACTIVE.store(false, Ordering::Release);
     }
 }
 

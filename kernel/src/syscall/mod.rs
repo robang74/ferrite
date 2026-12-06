@@ -140,7 +140,11 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         63 => sys_uname(f.rdi),
         72 => sys_fcntl(i(f.rdi), f.rsi as u32, f.rdx),
         73 => sys_flock(i(f.rdi), f.rsi as u32),
-        74 | 75 => { task::current().fdt().lock().get(i(f.rdi))?; Ok(0) }
+        74 | 75 => {
+            let file = task::current().fdt().lock().get(i(f.rdi))?;
+            file.inode.sync()?;
+            Ok(0)
+        }
         76 => sys_truncate(f.rdi, f.rsi as i64),
         77 => sys_ftruncate(i(f.rdi), f.rsi as i64),
         78 => sys_getdents(i(f.rdi), f.rsi, f.rdx as usize, false),
@@ -207,7 +211,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         158 => sys_arch_prctl(f.rdi as u32, f.rsi),
         160 => sys_prlimit(0, f.rdi as u32, f.rsi, 0),
         161 => sys_chroot(f.rdi),
-        162 => Ok(0),
+        162 => { if !crate::fs::ext4::sync_all(false) { crate::nvme::flush_all(); } Ok(0) }
         165 => sys_mount(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
         166 => sys_umount(f.rdi, f.rsi as u32),
         169 => sys_reboot(f.rdi as u32, f.rsi as u32, f.rdx as u32),
@@ -235,7 +239,9 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         234 => sys_tgkill(i(f.rdi), i(f.rsi), f.rdx as u32),
         235 => sys_utimes(crate::fs::AT_FDCWD, f.rdi, f.rsi),
         247 => sys_waitid(f.rdi as u32, i(f.rsi), f.rdx, f.r10 as u32, f.r8),
-        253..=255 => Err(ENOSYS), // inotify: not supported, callers fall back
+        253 => crate::fs::inotify::sys_inotify_init1(0),
+        254 => crate::fs::inotify::sys_inotify_add_watch(i(f.rdi), f.rsi, f.rdx as u32),
+        255 => crate::fs::inotify::sys_inotify_rm_watch(i(f.rdi), i(f.rsi)),
         257 => sys_openat(i(f.rdi), f.rsi, f.rdx as u32, f.r10 as u32),
         258 => sys_mkdirat(i(f.rdi), f.rsi, f.rdx as u32),
         259 => sys_mknodat(i(f.rdi), f.rsi, f.rdx as u32, f.r10),
@@ -267,7 +273,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         291 => sys_epoll_create1(f.rdi as u32),
         292 => sys_dup3(i(f.rdi), i(f.rsi), f.rdx as u32, false),
         293 => sys_pipe2(f.rdi, f.rsi as u32),
-        294 => Err(ENOSYS),
+        294 => crate::fs::inotify::sys_inotify_init1(f.rdi as u32),
         295 => sys_readv(i(f.rdi), f.rsi, f.rdx as usize, Some(f.r10 as i64)),
         296 => sys_writev(i(f.rdi), f.rsi, f.rdx as usize, Some(f.r10 as i64)),
         297 => sys_rt_sigqueueinfo(i(f.rsi), f.rdx as u32, f.r10),
@@ -277,6 +283,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         316 => sys_renameat2(i(f.rdi), f.rsi, i(f.rdx), f.r10, f.r8 as u32),
         318 => sys_getrandom(f.rdi, f.rsi as usize, f.rdx as u32),
         319 => sys_memfd_create(f.rdi, f.rsi as u32),
+        320 => crate::kexec::sys_kexec_file_load(i(f.rdi), i(f.rsi), f.rdx as usize, f.r10, f.r8),
         322 => sys_execve(f, i(f.rdi), f.rsi, f.rdx, f.r10, f.r8 as u32),
         324 => sys_membarrier(i(f.rdi), f.rsi as u32, i(f.rdx)),
         326 => sys_copy_file_range(i(f.rdi), f.rsi, i(f.rdx), f.r10, f.r8 as usize),

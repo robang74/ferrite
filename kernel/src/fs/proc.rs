@@ -72,6 +72,63 @@ impl Inode for ProcComm {
     fn fs_magic(&self) -> u64 { PROC_MAGIC }
 }
 
+/// Writable `/proc/prof`: read cycle-counter table, write anything to reset.
+struct ProfFile { ino: u64 }
+impl Inode for ProfFile {
+    fn stat(&self) -> Stat { Stat { dev: 3, ino: self.ino, mode: S_IFREG | 0o666, nlink: 1, blksize: 1024, ..Default::default() } }
+    fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
+        let data = crate::prof::format_table().into_bytes();
+        if off >= data.len() as u64 { return Ok(0) }
+        let n = buf.len().min(data.len() - off as usize);
+        buf.put(0, &data[off as usize..off as usize + n])?;
+        Ok(n)
+    }
+    fn write_at(&self, _off: u64, src: &IoSrc, _f: Option<&File>) -> KResult<usize> {
+        crate::prof::reset();
+        Ok(src.len())
+    }
+    fn truncate(&self, _l: u64) -> KResult<()> {
+        crate::prof::reset();
+        Ok(())
+    }
+    fn as_any(&self) -> &dyn Any { self }
+    fn fs_magic(&self) -> u64 { PROC_MAGIC }
+}
+
+/// Writable `/proc/pgo`: read LLVM raw profile (`.profraw`), write anything to reset counters.
+struct PgoFile {
+    ino: u64,
+    cached: crate::sync::SpinLock<Option<Vec<u8>>>,
+}
+impl Inode for PgoFile {
+    fn stat(&self) -> Stat { Stat { dev: 3, ino: self.ino, mode: S_IFREG | 0o666, nlink: 1, blksize: 4096, ..Default::default() } }
+    fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
+        let mut guard = self.cached.lock();
+        if off == 0 || guard.is_none() {
+            *guard = Some(crate::pgo::snapshot());
+        }
+        let data = guard.as_ref().unwrap();
+        if off >= data.len() as u64 { return Ok(0) }
+        let n = buf.len().min(data.len() - off as usize);
+        let chunk = data[off as usize..off as usize + n].to_vec();
+        drop(guard);
+        buf.put(0, &chunk)?;
+        Ok(n)
+    }
+    fn write_at(&self, _off: u64, src: &IoSrc, _f: Option<&File>) -> KResult<usize> {
+        *self.cached.lock() = None;
+        crate::pgo::reset();
+        Ok(src.len())
+    }
+    fn truncate(&self, _l: u64) -> KResult<()> {
+        *self.cached.lock() = None;
+        crate::pgo::reset();
+        Ok(())
+    }
+    fn as_any(&self) -> &dyn Any { self }
+    fn fs_magic(&self) -> u64 { PROC_MAGIC }
+}
+
 /// Top-level entries drivers add (Linux's proc_mkdir("driver/...")).
 static EXTRA: crate::sync::SpinLock<Vec<(&'static str, Arc<dyn Inode>)>> = crate::sync::SpinLock::new(Vec::new());
 pub fn register_root_entry(name: &'static str, node: Arc<dyn Inode>) { EXTRA.lock().push((name, node)); }
@@ -85,7 +142,7 @@ impl ProcDir {
     fn names(&self) -> Vec<Vec<u8>> {
         match &self.kind {
             DirKind::Root => {
-                let mut v: Vec<Vec<u8>> = ["self", "thread-self", "meminfo", "cpuinfo", "uptime", "loadavg", "mounts", "filesystems", "version", "stat", "sys", "cmdline", "devices", "modules", "kmsg"]
+                let mut v: Vec<Vec<u8>> = ["self", "thread-self", "meminfo", "cpuinfo", "uptime", "loadavg", "mounts", "filesystems", "version", "stat", "sys", "cmdline", "devices", "modules", "kmsg", "prof", "pgo"]
                     .iter().map(|s| s.as_bytes().to_vec()).collect();
                 for e in EXTRA.lock().iter() { v.push(e.0.as_bytes().to_vec()); }
                 for p in process::all_procs() { v.push(format!("{}", p.pid).into_bytes()); }
@@ -154,7 +211,9 @@ impl Inode for ProcDir {
                     })),
                     "devices" => ProcFile::new(0o444, Box::new(|| Ok(format!("Character devices:\n  1 mem\n  4 /dev/vc/0\n  4 tty\n  4 ttyS\n  5 /dev/tty\n  5 /dev/console\n{}\nBlock devices:\n", super::dev::chrdev_lines()).into_bytes()))),
                     "modules" => ProcFile::new(0o444, Box::new(|| Ok(Vec::new()))),
-                    "kmsg" => ProcFile::new(0o400, Box::new(|| Ok(Vec::new()))),
+                    "kmsg" => ProcFile::new(0o400, Box::new(|| Ok(crate::console::kmsg_snapshot()))),
+                    "prof" => Arc::new(ProfFile { ino: alloc_ino() }),
+                    "pgo" => Arc::new(PgoFile { ino: alloc_ino(), cached: crate::sync::SpinLock::new(None) }),
                     "sys" => dir(DirKind::Sys(&["kernel", "vm", "fs", "net"]), me),
                     _ => return EXTRA.lock().iter().find(|e| e.0 == s).map(|e| e.1.clone()).ok_or(ENOENT),
                 })
@@ -220,7 +279,8 @@ impl Inode for ProcDir {
                 Ok(match s {
                     "kernel" => dir(DirKind::Sys(&["hostname", "ostype", "osrelease", "pid_max", "random", "ngroups_max", "cap_last_cap", "overflowuid", "overflowgid"]), me),
                     "vm" => dir(DirKind::Sys(&["overcommit_memory", "max_map_count", "mmap_min_addr"]), me),
-                    "fs" => dir(DirKind::Sys(&["file-max", "nr_open", "pipe-max-size"]), me),
+                    "fs" => dir(DirKind::Sys(&["file-max", "nr_open", "pipe-max-size", "inotify"]), me),
+                    "inotify" => dir(DirKind::Sys(&["max_user_watches", "max_user_instances", "max_queued_events"]), me),
                     "net" => dir(DirKind::Sys(&[]), me),
                     "random" => dir(DirKind::Sys(&["boot_id", "uuid", "entropy_avail"]), me),
                     "hostname" => ProcFile::new(0o644, Box::new(|| { let mut v = crate::syscall::misc::hostname(); v.push(b'\n'); Ok(v) })),
@@ -236,6 +296,9 @@ impl Inode for ProcDir {
                     "file-max" => ProcFile::new(0o644, Box::new(|| Ok(b"9223372036854775807\n".to_vec()))),
                     "nr_open" => ProcFile::new(0o644, Box::new(|| Ok(b"1073741816\n".to_vec()))),
                     "pipe-max-size" => ProcFile::new(0o644, Box::new(|| Ok(b"1048576\n".to_vec()))),
+                    "max_user_watches" => ProcFile::new(0o644, Box::new(|| Ok(b"524288\n".to_vec()))),
+                    "max_user_instances" => ProcFile::new(0o644, Box::new(|| Ok(b"1024\n".to_vec()))),
+                    "max_queued_events" => ProcFile::new(0o644, Box::new(|| Ok(b"16384\n".to_vec()))),
                     "boot_id" | "uuid" => ProcFile::new(0o444, Box::new(|| {
                         let mut r = [0u8; 16]; crate::random::fill(&mut r);
                         Ok(format!("{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-4{:01x}{:02x}-a{:01x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}\n", r[0], r[1], r[2], r[3], r[4], r[5], r[6] & 15, r[7], r[8] & 15, r[9], r[10], r[11], r[12], r[13], r[14], r[15]).into_bytes())
@@ -336,8 +399,13 @@ fn pid_status(pid: i32) -> KResult<Vec<u8>> {
             else if acts[i].handler > 1 { sig_cgt |= 1u64 << i; }
         }
     }
-    Ok(format!("Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t\nVmSize:\t{:8} kB\nVmRSS:\t{:8} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\nCpus_allowed:\t1\nCpus_allowed_list:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
-        comm, st, pid, pid, p.ppid(), c.uid, c.euid, c.suid, c.euid, c.gid, c.egid, c.sgid, c.egid, vsize_kb, rss_kb, p.inner.lock().threads.len().max(1), pend,
+    let (nthreads, groups_str) = {
+        let pi = p.inner.lock();
+        let gs: Vec<String> = pi.groups.iter().map(|g| format!("{}", g)).collect();
+        (pi.threads.len().max(1), gs.join(" "))
+    };
+    Ok(format!("Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{}\nVmSize:\t{:8} kB\nVmRSS:\t{:8} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\nCpus_allowed:\t1\nCpus_allowed_list:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
+        comm, st, pid, pid, p.ppid(), c.uid, c.euid, c.suid, c.euid, c.gid, c.egid, c.sgid, c.egid, groups_str, vsize_kb, rss_kb, nthreads, pend,
         p.shared_pending.load(core::sync::atomic::Ordering::Relaxed), mask, sig_ign, sig_cgt).into_bytes())
 }
 

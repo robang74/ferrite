@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use crate::errno::*;
 use crate::fs::{self, dev::mkdev, File, Inode, IoBuf, IoSrc, Stat, S_IFBLK};
-use crate::mm::uaccess;
+use crate::mm::{p2v, uaccess};
 use crate::sync::SpinLock;
 
 const BLKGETSIZE: u32 = 0x1260;
@@ -21,6 +21,42 @@ pub trait BlockDevice: Send + Sync {
     fn num_blocks(&self) -> u64;
     fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> KResult<()>;
     fn write_blocks(&self, lba: u64, buf: &[u8]) -> KResult<()>;
+    /// Write blocks with Force Unit Access (durable on media before completion).
+    fn write_blocks_fua(&self, lba: u64, buf: &[u8]) -> KResult<()> {
+        self.write_blocks(lba, buf)?;
+        self.flush()
+    }
+    /// Zero-bounce scatter-gather read of `pfns.len()` 4 KiB pages straight into
+    /// physical frames `pfns` (NVMe programs PRP1 + PRP list directly; zero copies).
+    fn read_pages_dma(&self, lba: u64, pfns: &[usize]) -> KResult<()> {
+        if pfns.is_empty() { return Ok(()); }
+        let bs = self.block_size() as u64;
+        if bs == 0 || 4096 % bs != 0 { return Err(EINVAL); }
+        let spb = 4096 / bs;
+        for (i, &pfn) in pfns.iter().enumerate() {
+            let dst = unsafe { core::slice::from_raw_parts_mut(p2v((pfn as u64) << 12) as *mut u8, 4096) };
+            self.read_blocks(lba + (i as u64) * spb, dst)?;
+        }
+        Ok(())
+    }
+    /// Zero-bounce write of `len` bytes from physically contiguous RAM at `phys` (page-aligned).
+    fn write_phys_dma(&self, lba: u64, phys: u64, len: usize, fua: bool) -> KResult<()> {
+        let src = unsafe { core::slice::from_raw_parts(p2v(phys) as *const u8, len) };
+        if fua { self.write_blocks_fua(lba, src) } else { self.write_blocks(lba, src) }
+    }
+    /// Pipelined multi-command zero-bounce write of `(lba, phys, len)` runs (single doorbell per batch on NVMe).
+    fn write_phys_batch(&self, items: &[(u64, u64, usize)], fua: bool) -> KResult<()> {
+        for &(lba, phys, len) in items {
+            if len > 0 {
+                self.write_phys_dma(lba, phys, len, fua)?;
+            }
+        }
+        Ok(())
+    }
+    /// Flush volatile device write caches to durable storage.
+    fn flush(&self) -> KResult<()> { Ok(()) }
+    /// Whether `count` blocks from `lba` may be written (NVMe: the write grant).
+    fn writable(&self, _lba: u64, _count: u64) -> bool { true }
 }
 
 /// Partition slice over a parent `BlockDevice` with bounds-checked LBA offsetting.
@@ -59,6 +95,36 @@ impl BlockDevice for PartDev {
         if buf.is_empty() { return Ok(()); }
         let phys = self.check_range(lba, buf.len())?;
         self.parent.write_blocks(phys, buf)
+    }
+    fn write_blocks_fua(&self, lba: u64, buf: &[u8]) -> KResult<()> {
+        if buf.is_empty() { return Ok(()); }
+        let phys = self.check_range(lba, buf.len())?;
+        self.parent.write_blocks_fua(phys, buf)
+    }
+    fn read_pages_dma(&self, lba: u64, pfns: &[usize]) -> KResult<()> {
+        if pfns.is_empty() { return Ok(()); }
+        let phys = self.check_range(lba, pfns.len() * 4096)?;
+        self.parent.read_pages_dma(phys, pfns)
+    }
+    fn write_phys_dma(&self, lba: u64, phys: u64, len: usize, fua: bool) -> KResult<()> {
+        if len == 0 { return Ok(()); }
+        let start = self.check_range(lba, len)?;
+        self.parent.write_phys_dma(start, phys, len, fua)
+    }
+    fn write_phys_batch(&self, items: &[(u64, u64, usize)], fua: bool) -> KResult<()> {
+        if items.is_empty() { return Ok(()); }
+        let mut translated: Vec<(u64, u64, usize)> = Vec::with_capacity(items.len());
+        for &(lba, phys, len) in items {
+            if len == 0 { continue; }
+            let start = self.check_range(lba, len)?;
+            translated.push((start, phys, len));
+        }
+        if translated.is_empty() { return Ok(()); }
+        self.parent.write_phys_batch(&translated, fua)
+    }
+    fn flush(&self) -> KResult<()> { self.parent.flush() }
+    fn writable(&self, lba: u64, count: u64) -> bool {
+        lba.checked_add(count).is_some_and(|e| e <= self.num_blocks) && self.parent.writable(self.start_lba + lba, count)
     }
 }
 
