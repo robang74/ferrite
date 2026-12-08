@@ -7,6 +7,12 @@ name: Build and package Ferrite
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a public GitHub Release for this build"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -41,7 +47,8 @@ jobs:
 
       - name: Verify and release kernel
         run: |
-          mkdir -p dist
+          mkdir -p dist/
+          cp -f LICENSE dist/
           kernel=target/x86_64-unknown-none/release/ferrite
           test -f "$kernel" && cp "$kernel" dist/ferrite
           strip -s dist/ferrite ||:
@@ -62,8 +69,8 @@ jobs:
         with:
           name: ferrite-x86_64
           path: |
-            dist/ferrite-*-x86_64.tar.gz
-            dist/sha1sum.txt
+            dist/
+            
           if-no-files-found: error
           retention-days: 14
 
@@ -74,5 +81,30 @@ jobs:
           name: Ferrite ${{ github.ref_name }}
           generate_release_notes: true
           files: |
-            dist/ferrite-*-x86_64.tar.gz
-            dist/sha1sum.txt
+            dist/
+
+  release:
+    if: ${{ inputs.publish_release }}
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build package
+        uses: actions/download-artifact@v4
+        with:
+          name: ferrite-${{ needs.build.outputs.tag_name }}-x86_64
+          path: dist
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.build.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
+          name: Ferrite ${{ needs.build.outputs.tag_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          make_latest: true
+          files: |
+            dist/
