@@ -2,6 +2,20 @@
 
 Ferrite is a standalone `#![no_std]` x86_64 operating system kernel written in Rust (~60k lines of Rust across the kernel, UEFI loader, and vDSO) that implements the Linux x86_64 userspace ABI directly.
 
+[![Build and package Ferrite](https://github.com/robang74/ferrite/actions/workflows/build-release.yml/badge.svg)](https://github.com/robang74/ferrite/actions/workflows/build-release.yml)
+
+> [!NOTE]
+>
+> Ferrite original author [Aleksey Smolenchuk](https://github.com/lxe) did not clarified the licence by its repo and this project is forked and managed under the GitHub ToS and for the extention that the "fair use" allows. The `CI` workflow, that came [later](https://github.com/lxe/ferrite/pull/4) this fork start, aims for building, testing and possibly doing a release from the author, which currently is the only one that it is legally entitled to do that, until they clarify the license and/or the terms of use.
+> 
+> Under this perspective, the changes applied (apart this necessary note) are contained in a specific subdirectory ([`scripts/cpio`](https://github.com/robang74/ferrite/tree/devel/scripts/cpio)) which is indipendent from the rest of the project and can be separated at any time. While the badge above indicates the ability to build the project by 3rd-party toolchain, in order to check compatibility with 3rd-party applications. In my case, related to [test](https://github.com/robang74/working-in-progress/tree/main/uchaosys.qemu#quick-test) uChaoSys RNG and related test suite and verify the integration at `/init` time with [static](https://github.com/robang74/busybox-static/releases/tag/1.38.0) BusyBox. 
+>
+> + Roberto A. Foglietta ([@robang74](https://github.com/robang74))
+
+---
+
+Ferrite is a standalone `#![no_std]` x86_64 operating system kernel written in Rust (~60k lines of Rust across the kernel, UEFI loader, and vDSO) that implements the Linux x86_64 userspace ABI directly.
+
 Because it speaks the standard Linux ELF and syscall ABI, unmodified `x86_64-unknown-linux-gnu` and `-musl` binaries run without a custom toolchain or libc port. On bare metal and in QEMU, it boots a Wayland desktop (`labwc`, `foot`, `fuzzel`, `thunar`, Chromium/Helium, `btop`), runs `rustc`/`cargo` to compile its own release kernel, and drives an NVIDIA RTX 5090 over DRM/KMS/GEM and CUDA.
 
 The Wayland desktop environment, native apps, themes, icons, and Arch/AUR-style `PKGBUILD`s live in the companion repository **[ferrite-userland](https://github.com/lxe/ferrite-userland)**.
