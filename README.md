@@ -2,6 +2,32 @@
 
 [![Build and package Ferrite](https://github.com/robang74/ferrite/actions/workflows/build-release.yml/badge.svg)](https://github.com/robang74/ferrite/actions/workflows/build-release.yml)
 
+- This fork evolved in [Ferrite Basebox](https://github.com/robang74/ferrite-basebox) as building system, please follow the link.
+
+```
+       ___  ___  __   __  . ___  ___
+      |__  |__  |__) |__) |  |  |__
+_____ |    |___ |  \ |  \ |  |  |___ _____
+
+From kernel start to now at 74 ms, on:
+1: Intel(R) Core(TM) i5-8365U CPU @ 1.60GHz
+2: Intel(R) Core(TM) i5-8365U CPU @ 1.60GHz
+
+Linux 7.3.6-ferrite #1 SMP PREEMPT_DYNAMIC 3187a5a
+Run /init exec /linuxrc, 'halt -f' or 'qq' to exit
+
+BusyBox v1.36.1 (Ubuntu 1:1.36.1-6ubuntu3.1) built-in shell (ash)
+Enter 'help' for a list of built-in commands.
+
+root@rafbox:~# free
+              total   used   free  shared  buff/cache  available
+Mem:          65404   9340  56064       0           0      56060
+-/+ buffers/cache:    9340  56064
+Swap:             0      0      0
+
+root@rafbox:~#
+```
+
 > [!NOTE]
 >
 > Ferrite original author [Aleksey Smolenchuk](https://github.com/lxe) did not yet clarify the licence at the time this project forked. In the meantime this fork was managed under the GitHub ToS and for the extension that the "fair use" allows. For the aim below described.
