@@ -2,7 +2,7 @@
 
 Ferrite is a standalone `#![no_std]` x86_64 operating system kernel written in Rust (~60k lines of Rust across the kernel, UEFI loader, and vDSO) that implements the Linux x86_64 userspace ABI directly.
 
-[![Build and package Ferrite](https://github.com/robang74/ferrite/actions/workflows/build-release.yml/badge.svg)](https://github.com/robang74/ferrite/actions/workflows/build-release.yml)
+[![Build and package Ferrite](https://github.com/robang74/ferrite/actions/workflows/build-base.yml/badge.svg)](https://github.com/robang74/ferrite/actions/workflows/build-base.yml)
 
 - This fork evolved in [Ferrite Basebox](https://github.com/robang74/ferrite-basebox) as building system, please follow the link.
 
