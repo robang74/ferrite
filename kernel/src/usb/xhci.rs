@@ -31,7 +31,12 @@ const EV_CMD_COMP: u32 = 33;
 const EV_PORT_STATUS: u32 = 34;
 
 pub const CC_SUCCESS: u8 = 1;
+pub const CC_USB_TX_ERR: u8 = 4;
+pub const CC_STALL: u8 = 6;
 pub const CC_SHORT_PKT: u8 = 13;
+pub const CC_MISSED_SERVICE: u8 = 23;
+pub const CC_RING_UNDERRUN: u8 = 25;
+pub const CC_RING_OVERRUN: u8 = 26;
 
 pub const EP_ISOCH_OUT: u8 = 1;
 pub const EP_BULK_OUT: u8 = 2;
@@ -267,11 +272,18 @@ impl XhciInner {
         let mut port_events = Vec::new();
         let mut processed = false;
         loop {
-            let trb = unsafe { core::ptr::read_volatile(self.ev_va.add(self.ev_deq)) };
-            if (trb.control & 1) != self.ev_cycle {
+            // xHCI §4.9.4: hardware writes param & status before toggling the
+            // cycle bit in `control`. Read `control` first, acquire-fence, then
+            // read `param` & `status` so we never observe a torn 16-byte TRB.
+            let p = unsafe { self.ev_va.add(self.ev_deq) };
+            let control = unsafe { core::ptr::read_volatile(&(*p).control) };
+            if (control & 1) != self.ev_cycle {
                 break;
             }
             fence(Ordering::Acquire);
+            let param = unsafe { core::ptr::read_volatile(&(*p).param) };
+            let status = unsafe { core::ptr::read_volatile(&(*p).status) };
+            let trb = Trb { param, status, control };
             processed = true;
             let trb_type = (trb.control >> 10) & 0x3f;
             let cc = ((trb.status >> 24) & 0xff) as u8;
@@ -371,6 +383,7 @@ impl Xhci {
 
     fn wait_cmd(&self, timeout_ms: u64) -> Option<(u8, u8)> {
         let deadline = time::now() + timeout_ms * 1_000_000;
+        let can_sleep = cpu::irqs_enabled() && self.use_irqs.load(Ordering::Acquire);
         loop {
             let cbs = {
                 let mut g = self.inner.lock();
@@ -386,7 +399,14 @@ impl Xhci {
             };
             self.dispatch_cbs(cbs);
             if time::now() >= deadline { return None }
-            core::hint::spin_loop();
+            if can_sleep {
+                let _ = crate::task::wait::wait_uninterruptible_until(&[&self.wq], deadline, || {
+                    let g = self.inner.lock();
+                    if g.cmd_res.done { Some(()) } else { None }
+                });
+            } else {
+                core::hint::spin_loop();
+            }
         }
     }
 
@@ -415,7 +435,7 @@ impl Xhci {
                 return None;
             }
             if can_sleep {
-                let _ = crate::task::wait::wait_until(&[&self.wq], Some(deadline), || {
+                let _ = crate::task::wait::wait_uninterruptible_until(&[&self.wq], deadline, || {
                     let g = self.inner.lock();
                     if g.sync_res.done { Some(()) } else { None }
                 });
@@ -686,11 +706,40 @@ impl Xhci {
                 }
                 Ok(got)
             }
-            Some((cc, _)) => Err(cc),
+            Some((cc, _)) => {
+                // xHCI 1.2 §4.10.2.1: a STALL (6) or Transaction Error (4) transitions
+                // even EP0 (DCI 1) into Halted state. Reset EP0 + advance TR Dequeue so
+                // subsequent control transfers on this device never wedge.
+                if cc == CC_STALL || cc == CC_USB_TX_ERR {
+                    self.reset_ep_locked_cmd(slot, 1);
+                }
+                Err(cc)
+            }
             None => Err(0xfe),
         };
         if let Some(pfn) = dma_pfn { frame::put(pfn); }
         out
+    }
+
+    /// Internal Reset Endpoint + Set TR Dequeue helper when caller already holds `self.cmd_lock`.
+    fn reset_ep_locked_cmd(&self, slot: u8, dci: u8) -> bool {
+        {
+            let mut g = self.inner.lock();
+            g.cmd_res.done = false;
+            g.cmd_ring.push(0, 0, (TRB_RESET_EP << 10) | ((dci as u32) << 16) | ((slot as u32) << 24));
+            g.ring_db(0, 0);
+        }
+        if !matches!(self.wait_cmd(250), Some((CC_SUCCESS, _))) { return false }
+        {
+            let mut g = self.inner.lock();
+            let Some(Some(st)) = g.slots.get(slot as usize) else { return false };
+            let Some(ring) = st.rings[dci as usize].as_ref() else { return false };
+            let deq = (ring.pa + (ring.enq as u64) * 16) | (ring.cycle as u64);
+            g.cmd_res.done = false;
+            g.cmd_ring.push(deq, 0, (TRB_SET_TR_DEQ << 10) | ((dci as u32) << 16) | ((slot as u32) << 24));
+            g.ring_db(0, 0);
+        }
+        matches!(self.wait_cmd(250), Some((CC_SUCCESS, _)))
     }
 
     /// Configure (or reconfigure) a non-EP0 endpoint (`dci` = ep_num*2 + dir_in) and allocate its transfer ring.

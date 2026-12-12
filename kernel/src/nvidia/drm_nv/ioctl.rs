@@ -258,13 +258,12 @@ impl NvDrmFile {
                 let ctx_keep = ctx.clone();
                 let idx = ctx.semsurf_index;
                 fence.add_callback(move || {
-                    let c = ctx_keep.clone();
                     modeset::nvkms_enqueue(move || {
                         if let Some(d) = NV_DRM_DEV.try_get() {
-                            if !c.semsurf.is_null() {
+                            if !ctx_keep.semsurf.is_null() {
                                 let reg: FnRegSemCb = d.kapi.fn_ptr(NVKMS_KAPI_FN_REG_SEM_CB);
                                 let mut h: *mut c_void = core::ptr::null_mut();
-                                let _ = reg(d.p_dev, c.semsurf, None, core::ptr::null_mut(), idx, pre, post, &mut h);
+                                let _ = reg(d.p_dev, ctx_keep.semsurf, None, core::ptr::null_mut(), idx, pre, post, &mut h);
                             }
                         }
                     });
@@ -275,7 +274,8 @@ impl NvDrmFile {
                 let ctx = self.gem(SEMSURF_ATTACH_CTX_HANDLE.get(b))?;
                 let wait_val = SEMSURF_ATTACH_WAIT_VALUE.get(b);
                 let fence = self.create_semsurf_fence(&ctx, wait_val)?;
-                *target.resv_fence.lock() = Some(fence);
+                let old = target.resv_fence.lock().replace(fence);
+                drop(old);
             }
             DRM_NVIDIA_GET_DRM_FILE_UNIQUE_ID => {
                 FILE_UNIQUE_ID.set(b, self.unique_id);
@@ -424,12 +424,27 @@ impl NvDrmFile {
             NVKMS_LAYER_FLAGS.set(lc, NVKMS_LAYER_FLAG_SURFACE_CHANGED);
         }
 
-        // Wait for any explicit/implicit GPU rendering fence before scanout flip
+        // Wait for any explicit/implicit GPU rendering fence before scanout flip.
+        // Cap the synchronous compositor wait to 150 ms so a stalled/dying client
+        // cannot freeze labwc/Wayland for seconds, and log timeouts for visibility.
         if !test_only {
             let eff_fence = in_fence.or_else(|| fb.and_then(|f| f.gem.resv_fence.lock().clone()));
             if let Some(f) = eff_fence {
                 if !f.is_signaled() {
-                    let _ = f.wait(Some(crate::time::now() + 2_000_000_000));
+                    const FENCE_WAIT_NS: u64 = 150_000_000;
+                    if let Ok(false) = f.wait(Some(crate::time::now().saturating_add(FENCE_WAIT_NS))) {
+                        static LAST_FENCE_WARN_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+                        let now = crate::time::now();
+                        let prev = LAST_FENCE_WARN_NS.load(Ordering::Relaxed);
+                        if now.saturating_sub(prev) >= 1_000_000_000
+                            && LAST_FENCE_WARN_NS.compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+                        {
+                            crate::println!(
+                                "nvidia-drm: fence wait timeout on crtc {} (>{} ms), proceeding with flip",
+                                crtc_id, FENCE_WAIT_NS / 1_000_000
+                            );
+                        }
+                    }
                 }
             }
             unsafe { core::arch::asm!("sfence") };

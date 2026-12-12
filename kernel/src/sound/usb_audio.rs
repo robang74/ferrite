@@ -14,7 +14,10 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::errno::*;
 use crate::mm::{frame, p2v};
 use crate::sync::{Once, SpinLock};
-use crate::usb::xhci::{Xhci, CC_SHORT_PKT, CC_SUCCESS, EP_ISOCH_IN, EP_ISOCH_OUT};
+use crate::usb::xhci::{
+    Xhci, CC_MISSED_SERVICE, CC_RING_OVERRUN, CC_RING_UNDERRUN, CC_SHORT_PKT, CC_SUCCESS,
+    EP_ISOCH_IN, EP_ISOCH_OUT,
+};
 use crate::usb::{self, UsbDeviceInfo};
 use super::params::{
     self, Constraints, Hw, FORMAT_S16_LE, FORMAT_S32_LE, INFO_BATCH, INFO_INTERLEAVED,
@@ -69,12 +72,14 @@ struct StreamConfig {
     xhci: Arc<Xhci>,
     slot: u8,
     speed: u8,
+    vid: u16,
+    pid: u16,
     is_uac2: bool,
     ctrl_iface: u8,
     stream_iface: u8,
     is_capture: bool,
     clock_id: u8,
-    feature_units: Vec<u8>,
+    feature_units: Vec<FuInfo>,
     terminal_type: u16,
     alts: Vec<AudioAlt>,
     hw: Hw,
@@ -130,6 +135,7 @@ struct RunState {
     hw_byte_pos: usize,
     period_acc: usize,
     inflight: VecDeque<InFlight>,
+    logged_err_cc: bool,
 }
 
 impl RunState {
@@ -150,6 +156,7 @@ impl RunState {
             hw_byte_pos: 0,
             period_acc: 0,
             inflight: VecDeque::new(),
+            logged_err_cc: false,
         }
     }
 
@@ -164,6 +171,7 @@ impl RunState {
 }
 
 struct UsbAudioStream {
+    card_no: u32,
     cfg: StreamConfig,
     sub: Once<Arc<Substream>>,
     run: SpinLock<RunState>,
@@ -225,6 +233,16 @@ impl UsbAudioStream {
         })
     }
 
+    /// Logitech/Blue UAC1 firmware (e.g. `046d:0ab7` Blue Microphones rev 0.20) drops or
+    /// stalls back-to-back class control requests without a ~1-2 ms inter-message gap
+    /// (Linux `QUIRK_FLAG_CTL_MSG_DELAY_1M`).
+    #[inline]
+    fn ctl_delay(&self) {
+        if self.cfg.vid == 0x046d {
+            self.cfg.xhci.sleep_ms(2);
+        }
+    }
+
     fn set_sample_rate(&self, alt: &AudioAlt, rate: u32) {
         if self.cfg.is_uac2 {
             if self.cfg.clock_id != 0 {
@@ -248,47 +266,123 @@ impl UsbAudioStream {
                 3, 0,
             ];
             let _ = self.cfg.xhci.control_xfer(self.cfg.slot, setup, false, &mut data);
+            self.ctl_delay();
         }
     }
 
     fn unmute_units(&self) {
-        for &uid in &self.cfg.feature_units {
-            let windex = ((uid as u16) << 8) | (self.cfg.ctrl_iface as u16);
-            // Unmute master (0) and stereo channels (1, 2)
-            for ch in 0..=2u8 {
-                let mut mute = [0u8; 1];
-                let setup = [
-                    0x21, 0x01, // SET_CUR / CUR
-                    ch, 0x01,   // FU_MUTE_CONTROL (1) << 8 | ch
-                    windex as u8, (windex >> 8) as u8,
-                    1, 0,
-                ];
-                let _ = self.cfg.xhci.control_xfer(self.cfg.slot, setup, false, &mut mute);
-            }
-            // If current volume is at minimum (effectively muted), lift to a safe -6 dB below max
+        for fu in &self.cfg.feature_units {
+            let windex = ((fu.id as u16) << 8) | (self.cfg.ctrl_iface as u16);
             if self.cfg.is_uac2 {
-                let mut range = [0u8; 14];
-                let get_rng = [
-                    0xA1, 0x02, // Dev->Host Class Interface, RANGE
-                    0x00, 0x02, // FU_VOLUME_CONTROL (2) << 8 | master
-                    windex as u8, (windex >> 8) as u8,
-                    14, 0,
-                ];
-                if let Ok(n) = self.cfg.xhci.control_xfer(self.cfg.slot, get_rng, true, &mut range) {
-                    if n >= 8 && u16::from_le_bytes([range[0], range[1]]) >= 1 {
-                        let vmin = i16::from_le_bytes([range[2], range[3]]);
-                        let vmax = i16::from_le_bytes([range[4], range[5]]);
-                        for ch in 0..=2u8 {
-                            let mut cur = [0u8; 2];
-                            let get_cur = [0xA1, 0x01, ch, 0x02, windex as u8, (windex >> 8) as u8, 2, 0];
-                            if let Ok(2) = self.cfg.xhci.control_xfer(self.cfg.slot, get_cur, true, &mut cur) {
-                                let vcur = i16::from_le_bytes(cur);
-                                if vcur <= vmin && vmax > vmin {
-                                    let target = vmax.saturating_sub(1536).clamp(vmin, vmax);
-                                    let mut val = target.to_le_bytes();
-                                    let set_cur = [0x21, 0x01, ch, 0x02, windex as u8, (windex >> 8) as u8, 2, 0];
-                                    let _ = self.cfg.xhci.control_xfer(self.cfg.slot, set_cur, false, &mut val);
+                // UAC2 bmaControls(ch): bits 1:0 = Mute (3=RW), bits 3:2 = Volume (3=RW).
+                // On Realtek ALC4080 (0db0:124b), ch 0 has Mute RW only and ch 1..=8 have Volume RW only.
+                let mut mute_chs: Vec<u8> = Vec::new();
+                let mut vol_chs: Vec<u8> = Vec::new();
+                for (ch, &ctrl) in fu.controls.iter().enumerate() {
+                    if ch > 16 { break }
+                    if (ctrl & 0x03) == 0x03 { mute_chs.push(ch as u8); }
+                    if ((ctrl >> 2) & 0x03) == 0x03 { vol_chs.push(ch as u8); }
+                }
+                if mute_chs.is_empty() && fu.controls.is_empty() {
+                    mute_chs.extend_from_slice(&[0, 1, 2]);
+                }
+                for ch in mute_chs {
+                    let mut mute = [0u8; 1];
+                    let setup = [
+                        0x21, 0x01, // Host->Dev Class Interface, CUR
+                        ch, 0x01,   // FU_MUTE_CONTROL (1) << 8 | ch
+                        windex as u8, (windex >> 8) as u8,
+                        1, 0,
+                    ];
+                    let _ = self.cfg.xhci.control_xfer(self.cfg.slot, setup, false, &mut mute);
+                }
+                if vol_chs.is_empty() && fu.controls.is_empty() {
+                    vol_chs.extend_from_slice(&[0, 1, 2]);
+                }
+                if let Some(&rng_ch) = vol_chs.first() {
+                    let mut range = [0u8; 14];
+                    let get_rng = [
+                        0xA1, 0x02, // Dev->Host Class Interface, RANGE
+                        rng_ch, 0x02, // FU_VOLUME_CONTROL (2) << 8 | rng_ch
+                        windex as u8, (windex >> 8) as u8,
+                        14, 0,
+                    ];
+                    if let Ok(n) = self.cfg.xhci.control_xfer(self.cfg.slot, get_rng, true, &mut range) {
+                        if n >= 8 && u16::from_le_bytes([range[0], range[1]]) >= 1 {
+                            let vmin = i16::from_le_bytes([range[2], range[3]]);
+                            let vmax = i16::from_le_bytes([range[4], range[5]]);
+                            // Target -10 dB below max (256 units/dB -> 2560), clamped within [vmin, vmax]
+                            let floor = vmax.saturating_sub(5120).max(vmin);
+                            let target = vmax.saturating_sub(2560).clamp(vmin, vmax);
+                            for ch in vol_chs {
+                                let mut cur = [0u8; 2];
+                                let get_cur = [0xA1, 0x01, ch, 0x02, windex as u8, (windex >> 8) as u8, 2, 0];
+                                if let Ok(2) = self.cfg.xhci.control_xfer(self.cfg.slot, get_cur, true, &mut cur) {
+                                    let vcur = i16::from_le_bytes(cur);
+                                    if (vcur <= vmin || vcur == i16::MIN || vcur < floor) && vmax > vmin {
+                                        let mut val = target.to_le_bytes();
+                                        let set_cur = [0x21, 0x01, ch, 0x02, windex as u8, (windex >> 8) as u8, 2, 0];
+                                        let _ = self.cfg.xhci.control_xfer(self.cfg.slot, set_cur, false, &mut val);
+                                    }
                                 }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // UAC1: bit 0 = Mute, bit 1 = Volume
+                let mut mute_chs: Vec<u8> = Vec::new();
+                let mut vol_chs: Vec<u8> = Vec::new();
+                for (ch, &ctrl) in fu.controls.iter().enumerate() {
+                    if ch > 16 { break }
+                    if (ctrl & 0x01) != 0 { mute_chs.push(ch as u8); }
+                    if (ctrl & 0x02) != 0 { vol_chs.push(ch as u8); }
+                }
+                if mute_chs.is_empty() && fu.controls.is_empty() {
+                    mute_chs.extend_from_slice(&[0, 1, 2]);
+                }
+                for ch in mute_chs {
+                    let mut mute = [0u8; 1];
+                    let setup = [0x21, 0x01, ch, 0x01, windex as u8, (windex >> 8) as u8, 1, 0];
+                    let _ = self.cfg.xhci.control_xfer(self.cfg.slot, setup, false, &mut mute);
+                    self.ctl_delay();
+                }
+                for ch in vol_chs {
+                    let mut bmin = [0u8; 2];
+                    let mut bmax = [0u8; 2];
+                    let mut bcur = [0u8; 2];
+                    let gmin = [0xA1, 0x82, ch, 0x02, windex as u8, (windex >> 8) as u8, 2, 0];
+                    let gmax = [0xA1, 0x83, ch, 0x02, windex as u8, (windex >> 8) as u8, 2, 0];
+                    let gcur = [0xA1, 0x81, ch, 0x02, windex as u8, (windex >> 8) as u8, 2, 0];
+                    let rmin = self.cfg.xhci.control_xfer(self.cfg.slot, gmin, true, &mut bmin);
+                    self.ctl_delay();
+                    let rmax = self.cfg.xhci.control_xfer(self.cfg.slot, gmax, true, &mut bmax);
+                    self.ctl_delay();
+                    let rcur = self.cfg.xhci.control_xfer(self.cfg.slot, gcur, true, &mut bcur);
+                    self.ctl_delay();
+                    if let (Ok(2), Ok(2), Ok(2)) = (rmin, rmax, rcur) {
+                        let vmin = i16::from_le_bytes(bmin);
+                        let vmax = i16::from_le_bytes(bmax);
+                        let vcur = i16::from_le_bytes(bcur);
+                        if vmax > vmin {
+                            let target = if self.cfg.is_capture {
+                                // Healthy mid-range capture gain (e.g. +4.5 dB on Blue Yeti -12..+21 dB)
+                                ((vmin as i32 + vmax as i32) / 2)
+                                    .max(0)
+                                    .clamp(vmin as i32, vmax as i32) as i16
+                            } else {
+                                vmax.saturating_sub(2560).clamp(vmin, vmax)
+                            };
+                            let too_low = if self.cfg.is_capture {
+                                vcur <= vmin || vcur == i16::MIN || vcur < target
+                            } else {
+                                vcur <= vmin || vcur == i16::MIN
+                            };
+                            if too_low {
+                                let mut val = target.to_le_bytes();
+                                let scur = [0x21, 0x01, ch, 0x02, windex as u8, (windex >> 8) as u8, 2, 0];
+                                let _ = self.cfg.xhci.control_xfer(self.cfg.slot, scur, false, &mut val);
+                                self.ctl_delay();
                             }
                         }
                     }
@@ -309,10 +403,50 @@ impl UsbAudioStream {
             dci_to_ring = r.dci;
             // Ring Underrun (25) / Ring Overrun (26) deliver trb_pa == 0 without consuming a TRB.
             if trb_pa == 0 {
-                if !r.inflight.is_empty() {
+                if r.inflight.is_empty() && (cc == CC_RING_OVERRUN || cc == CC_RING_UNDERRUN) {
+                    if let (Some(setup), Some(dma)) = (r.setup.clone(), r.dma.as_ref()) {
+                        let dma_pa = dma.pa;
+                        let dma_va = dma.va;
+                        let is_capture = self.cfg.is_capture;
+                        let pkt_size = r.pkt_size;
+                        let max_esit = r.max_esit;
+                        let ioc_every = r.ioc_every;
+                        let frame_bytes = setup.frame_bytes.max(1);
+                        let active_slots = if r.pkt_rate_hz >= 4000 { DMA_SLOTS.min(64) } else { DMA_SLOTS.min(16) };
+                        for slot_idx in 0..active_slots {
+                            let req_len = if is_capture {
+                                max_esit
+                            } else {
+                                let len = r.next_playback_bytes(setup.rate, frame_bytes);
+                                let dst = unsafe {
+                                    core::slice::from_raw_parts_mut(dma_va.add(slot_idx * DMA_SLOT_BYTES), len)
+                                };
+                                r.submit_byte_pos = copy_from_ring(&setup.ring, r.submit_byte_pos, dst);
+                                len
+                            };
+                            r.ioc_ctr += 1;
+                            let ioc = is_capture || (r.ioc_ctr >= ioc_every) || (slot_idx + 1 == active_slots);
+                            if ioc { r.ioc_ctr = 0; }
+                            let slot_pa = dma_pa + (slot_idx * DMA_SLOT_BYTES) as u64;
+                            if let Some(new_trb) = self.cfg.xhci.submit_isoch(
+                                self.cfg.slot, dci_to_ring, slot_pa, req_len as u32, pkt_size, ioc, is_capture, false,
+                            ) {
+                                r.inflight.push_back(InFlight { trb_pa: new_trb, slot_idx, req_len });
+                                need_db = true;
+                            }
+                        }
+                    }
+                } else if !r.inflight.is_empty() {
                     need_db = true;
                 }
             } else if let Some(pos) = r.inflight.iter().position(|e| e.trb_pa == trb_pa) {
+                if self.cfg.is_capture && cc != CC_SUCCESS && cc != CC_SHORT_PKT && cc != CC_MISSED_SERVICE && !r.logged_err_cc {
+                    r.logged_err_cc = true;
+                    crate::println!(
+                        "usb-audio: capture xfer err slot {} dci {} cc={} residual={}",
+                        self.cfg.slot, dci_to_ring, cc, residual
+                    );
+                }
                 let Some(setup) = r.setup.clone() else { return };
                 let Some(dma) = r.dma.as_ref() else { return };
                 let dma_pa = dma.pa;
@@ -472,6 +606,7 @@ impl Backend for UsbAudioStream {
             r.period_acc = 0;
             r.bres_acc = 0;
             r.ioc_ctr = 0;
+            r.logged_err_cc = false;
             (alt, rate, prev)
         };
         self.hw_ptr_frames.store(0, Ordering::Release);
@@ -484,9 +619,15 @@ impl Backend for UsbAudioStream {
 
         // Reset to alt 0 first (clean device FIFO state), then select active alt
         let _ = usb::set_interface(&self.cfg.xhci, self.cfg.slot, self.cfg.stream_iface, 0);
-        if usb::set_interface(&self.cfg.xhci, self.cfg.slot, self.cfg.stream_iface, alt.alt).is_err() {
+        self.ctl_delay();
+        if let Err(cc) = usb::set_interface(&self.cfg.xhci, self.cfg.slot, self.cfg.stream_iface, alt.alt) {
+            crate::println!(
+                "usb-audio: slot {} SET_INTERFACE({}, {}) failed (cc={})",
+                self.cfg.slot, self.cfg.stream_iface, alt.alt, cc
+            );
             return Err(EIO);
         }
+        self.ctl_delay();
 
         self.set_sample_rate(&alt, rate);
         self.unmute_units();
@@ -500,6 +641,10 @@ impl Backend for UsbAudioStream {
             alt.interval,
             self.cfg.speed,
         ) {
+            crate::println!(
+                "usb-audio: slot {} configure_endpoint(dci={}, type={}, mps={:#x}, int={}) failed",
+                self.cfg.slot, dci, ep_type, alt.raw_max_pkt, alt.interval
+            );
             return Err(EIO);
         }
 
@@ -610,9 +755,11 @@ struct TermInfo {
     clock_id: u8,
 }
 
+#[derive(Clone)]
 struct FuInfo {
     id: u8,
     source_id: u8,
+    controls: Vec<u32>,
 }
 
 fn alsa_fmt_from_pcm(subslot_bytes: u8, bit_res: u8) -> Option<u32> {
@@ -683,25 +830,30 @@ fn resolve_terminal_and_units(
     is_capture: bool,
     terms: &[TermInfo],
     fus: &[FuInfo],
+    passthrough: &[(u8, u8)],
     clock_sel: &[(u8, u8)],
-) -> (u16, u8, Vec<u8>) {
+) -> (u16, u8, Vec<FuInfo>) {
     let mut clock_id = terms.iter().find(|t| t.id == term_link).map(|t| t.clock_id).unwrap_or(0);
     // Resolve clock selector -> first clock source
     if let Some(&(_, src_clk)) = clock_sel.iter().find(|&&(sel, _)| sel == clock_id) {
         clock_id = src_clk;
     }
 
-    let mut found_fus = Vec::new();
+    let mut found_fus: Vec<FuInfo> = Vec::new();
     let mut peer_type = if is_capture { 0x0201 } else { 0x0301 };
 
     if is_capture {
-        // Walk backwards from USB Output Terminal (term_link) -> FUs -> Input Terminal (Mic/Line)
+        // Walk backwards from USB Output Terminal (term_link) -> FUs / Extension / Mixer / Selector Units -> Input Terminal
         let mut cur = terms.iter().find(|t| t.id == term_link).map(|t| t.source_id).unwrap_or(0);
-        for _ in 0..8 {
+        for _ in 0..12 {
             if cur == 0 { break }
             if let Some(fu) = fus.iter().find(|f| f.id == cur) {
-                if !found_fus.contains(&fu.id) { found_fus.push(fu.id); }
+                if !found_fus.iter().any(|x| x.id == fu.id) { found_fus.push(fu.clone()); }
                 cur = fu.source_id;
+                continue;
+            }
+            if let Some(&(_, src)) = passthrough.iter().find(|&&(id, _)| id == cur) {
+                cur = src;
                 continue;
             }
             if let Some(t) = terms.iter().find(|t| t.id == cur && t.is_input) {
@@ -712,12 +864,16 @@ fn resolve_terminal_and_units(
             break;
         }
     } else {
-        // Walk forwards from USB Input Terminal (term_link) -> FUs -> Output Terminal (Speaker/HP)
+        // Walk forwards from USB Input Terminal (term_link) -> FUs / Extension / Mixer / Selector Units -> Output Terminal
         let mut cur = term_link;
-        for _ in 0..8 {
+        for _ in 0..12 {
             if let Some(fu) = fus.iter().find(|f| f.source_id == cur) {
-                if !found_fus.contains(&fu.id) { found_fus.push(fu.id); }
+                if !found_fus.iter().any(|x| x.id == fu.id) { found_fus.push(fu.clone()); }
                 cur = fu.id;
+                continue;
+            }
+            if let Some(&(id, _)) = passthrough.iter().find(|&&(_, src)| src == cur) {
+                cur = id;
                 continue;
             }
             if let Some(t) = terms.iter().find(|t| !t.is_input && t.source_id == cur) {
@@ -804,6 +960,7 @@ pub fn probe_device(dev: &UsbDeviceInfo) {
     let mut is_uac2 = false;
     let mut terms: Vec<TermInfo> = Vec::new();
     let mut fus: Vec<FuInfo> = Vec::new();
+    let mut passthrough: Vec<(u8, u8)> = Vec::new(); // (unit_id, source_id) for Mixer/Selector/Extension units
     let mut clock_sel: Vec<(u8, u8)> = Vec::new();
 
     // Per streaming interface: (iface_num, is_uac2, Vec<AudioAlt>)
@@ -927,12 +1084,27 @@ pub fn probe_device(dev: &UsbDeviceInfo) {
                                 clock_id: d[8],
                             });
                         }
-                        0x06 if dlen >= 5 => {
-                            fus.push(FuInfo { id: d[3], source_id: d[4] });
+                        0x06 if dlen >= 6 => {
+                            // UAC2 FEATURE_UNIT: bUnitID=d[3], bSourceID=d[4], bmaControls[0..n] = 4B each, iFeature=d[dlen-1]
+                            let nch = (dlen - 6) / 4;
+                            let mut controls = Vec::with_capacity(nch);
+                            for i in 0..nch {
+                                let o = 5 + i * 4;
+                                controls.push(u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]));
+                            }
+                            fus.push(FuInfo { id: d[3], source_id: d[4], controls });
                         }
                         0x0B if dlen >= 6 && d[4] >= 1 => {
                             // UAC2 CLOCK_SELECTOR: bClockID=d[3], baCSourceID[0]=d[5]
                             clock_sel.push((d[3], d[5]));
+                        }
+                        0x04 | 0x05 if dlen >= 6 && d[4] >= 1 => {
+                            // UAC1 MIXER_UNIT (4) / SELECTOR_UNIT (5): bUnitID=d[3], bNrInPins=d[4], baSourceID[0]=d[5]
+                            passthrough.push((d[3], d[5]));
+                        }
+                        0x08 if dlen >= 8 && d[6] >= 1 => {
+                            // UAC1 EXTENSION_UNIT (8): bUnitID=d[3], wExtCode=d[4..6], bNrInPins=d[6], baSourceID[0]=d[7]
+                            passthrough.push((d[3], d[7]));
                         }
                         _ => {}
                     }
@@ -958,8 +1130,28 @@ pub fn probe_device(dev: &UsbDeviceInfo) {
                                 clock_id: 0,
                             });
                         }
-                        0x06 if dlen >= 5 => {
-                            fus.push(FuInfo { id: d[3], source_id: d[4] });
+                        0x06 if dlen >= 7 => {
+                            // UAC1 FEATURE_UNIT: bUnitID=d[3], bSourceID=d[4], bControlSize=d[5], bmaControls[0..n], iFeature
+                            let csz = (d[5] as usize).max(1);
+                            let nch = (dlen - 7) / csz;
+                            let mut controls = Vec::with_capacity(nch);
+                            for i in 0..nch {
+                                let o = 6 + i * csz;
+                                let mut v = 0u32;
+                                for b in 0..csz.min(4) {
+                                    v |= (d[o + b] as u32) << (b * 8);
+                                }
+                                controls.push(v);
+                            }
+                            fus.push(FuInfo { id: d[3], source_id: d[4], controls });
+                        }
+                        0x04 | 0x05 if dlen >= 6 && d[4] >= 1 => {
+                            // UAC1 MIXER_UNIT (4) / SELECTOR_UNIT (5): bUnitID=d[3], bNrInPins=d[4], baSourceID[0]=d[5]
+                            passthrough.push((d[3], d[5]));
+                        }
+                        0x08 if dlen >= 8 && d[6] >= 1 => {
+                            // UAC1 EXTENSION_UNIT (8): bUnitID=d[3], wExtCode=d[4..6], bNrInPins=d[6], baSourceID[0]=d[7]
+                            passthrough.push((d[3], d[7]));
                         }
                         _ => {}
                     }
@@ -1044,7 +1236,7 @@ pub fn probe_device(dev: &UsbDeviceInfo) {
         let is_capture = (rif.alts[0].ep_addr & 0x80) != 0;
         let term_link = rif.alts[0].terminal_link;
         let (term_type, clock_id, feature_units) = resolve_terminal_and_units(
-            term_link, is_capture, &terms, &fus, &clock_sel,
+            term_link, is_capture, &terms, &fus, &passthrough, &clock_sel,
         );
 
         let supported_rates: Vec<u32> = if is_uac2 {
@@ -1095,6 +1287,8 @@ pub fn probe_device(dev: &UsbDeviceInfo) {
             xhci: dev.xhci.clone(),
             slot: dev.slot,
             speed: dev.speed,
+            vid: dev.vid,
+            pid: dev.pid,
             is_uac2,
             ctrl_iface,
             stream_iface: rif.iface,
@@ -1127,11 +1321,12 @@ pub fn probe_device(dev: &UsbDeviceInfo) {
             .unwrap_or("USB Audio");
         let pcm_name = format!("USB Audio ({})", pcm_label);
 
-        let mut streams: [Option<Arc<Substream>>; 2] = [None, None];
+        let mut streams: [Vec<Arc<Substream>>; 2] = [Vec::new(), Vec::new()];
         for (dir, maybe_cfg) in [(PLAYBACK, pb_cfg), (CAPTURE, cap_cfg)] {
             let Some(sc) = maybe_cfg else { continue };
             let dir_str = if dir == PLAYBACK { "Playback" } else { "Capture" };
             let st = Arc::new(UsbAudioStream {
+                card_no,
                 cfg: sc,
                 sub: Once::new(),
                 run: SpinLock::new(RunState::new()),
@@ -1141,6 +1336,8 @@ pub fn probe_device(dev: &UsbDeviceInfo) {
             let meta = Meta {
                 card: card_no,
                 device: idx as u32,
+                subdevice: 0,
+                subdevices_count: 1,
                 stream: dir,
                 id: format!("USB Audio #{}", idx),
                 name: format!("{} {}", pcm_name, dir_str),
@@ -1151,7 +1348,7 @@ pub fn probe_device(dev: &UsbDeviceInfo) {
             let sub = Substream::new(meta, st.clone());
             st.sub.set(sub.clone());
             ACTIVE_STREAMS.lock().push(st);
-            streams[dir] = Some(sub);
+            streams[dir].push(sub);
         }
 
         pcms.push(Pcm {
@@ -1190,16 +1387,44 @@ pub fn probe() {
     }
 }
 
-/// Mark streams on a hot-unplugged USB slot as disconnected.
+/// Cleanly tear down streams and unregister the ALSA card for a hot-unplugged USB slot.
 pub fn disconnect(slot: u8) {
     PROBED_SLOTS.lock().retain(|&s| s != slot);
-    let streams = ACTIVE_STREAMS.lock().clone();
-    for st in streams {
-        if st.cfg.slot == slot {
-            st.disconnected.store(true, Ordering::Release);
+    let mut removed: Vec<Arc<UsbAudioStream>> = Vec::new();
+    {
+        let mut active = ACTIVE_STREAMS.lock();
+        let mut i = 0;
+        while i < active.len() {
+            if active[i].cfg.slot == slot {
+                removed.push(active.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+    let mut cards_to_remove: Vec<u32> = Vec::new();
+    for st in removed {
+        st.disconnected.store(true, Ordering::Release);
+        let dci = {
             let mut r = st.run.lock();
             r.running = false;
             r.inflight.clear();
+            let d = r.dci;
+            r.dci = 0;
+            d
+        };
+        if dci != 0 {
+            st.cfg.xhci.unregister_async_cb(slot, dci);
         }
+        if let Some(sub) = st.sub.try_get() {
+            sub.disconnect();
+        }
+        if !cards_to_remove.contains(&st.card_no) {
+            cards_to_remove.push(st.card_no);
+        }
+    }
+    for card_no in cards_to_remove {
+        super::unregister_card(card_no);
+        crate::println!("usb-audio: unregistered card {} (slot {})", card_no, slot);
     }
 }

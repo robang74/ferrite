@@ -1,33 +1,29 @@
 //! User address spaces: VMAs, demand paging, copy-on-write, fork, teardown.
+mod tlb;
+pub use tlb::{flush_all, membarrier_sync, switch_mm_noirq, switch_to_kernel_mm, tlb_shootdown_ipi};
+
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use crate::arch::{cpu, gdt, smp};
 use crate::arch::trap::TrapFrame;
 use crate::errno::*;
 use crate::fs::Inode;
-use crate::sync::{RawRwLock, RawSpinLock};
+use crate::sync::SleepRwLock;
 use super::paging::{self, table, A, ADDR_MASK, D, NX, P, PCD, PS, PWT, U, W};
 use super::{frame, page_ptr, PAGE_SIZE, USER_END};
 
-pub const PROT_READ: u32 = 1;
-pub const PROT_WRITE: u32 = 2;
-pub const PROT_EXEC: u32 = 4;
-pub const MAP_SHARED: u32 = 0x01;
-pub const MAP_PRIVATE: u32 = 0x02;
-pub const MAP_FIXED: u32 = 0x10;
-pub const MAP_ANONYMOUS: u32 = 0x20;
+pub use crate::uapi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
 pub const MAP_32BIT: u32 = 0x40;
 pub const MAP_GROWSDOWN: u32 = 0x100;
 pub const MAP_NORESERVE: u32 = 0x4000;
 pub const MAP_POPULATE: u32 = 0x8000;
-pub const MAP_FIXED_NOREPLACE: u32 = 0x100000;
 /// Internal VMA flag: disable automatic 2 MiB THP promotion (set by `MADV_NOHUGEPAGE`
 /// or sub-2 MiB `MADV_DONTNEED` so allocator arenas like jemalloc avoid THP split storms).
 const VMA_NOHUGEPAGE: u32 = 1 << 30;
 /// Single-page `invlpg` threshold before falling back to full TLB reload (matches Linux's 33).
-const TLB_SINGLE_PAGE_CEILING: usize = 32;
+pub(self) const TLB_SINGLE_PAGE_CEILING: usize = 32;
 
 /// PTE software bit: page is mapped but PROT_NONE (P cleared, frame kept).
 const SW_PROTNONE: u64 = 1 << 9;
@@ -72,144 +68,10 @@ pub struct Mm {
     /// Monotonic TLB invalidation generation (unique base per `Mm`, incremented on
     /// every flush so stale PCIDs on remote CPUs flush automatically on CR3 load).
     pub tlb_gen: AtomicU64,
-    pub inner: RawRwLock<MmInner>,
+    pub inner: SleepRwLock<MmInner>,
 }
 
 static NEXT_MM_GEN: AtomicU64 = AtomicU64::new(1);
-
-// ---- SMP TLB shootdown & membarrier IPI protocol ----
-// `SHOOTDOWN_LOCK` is a `RawSpinLock` (IRQs stay enabled!) so two CPUs
-// shooting down concurrently can still service each other's IPIs without deadlock.
-static SHOOTDOWN_LOCK: RawSpinLock<()> = RawSpinLock::new(());
-static SD_PML4: AtomicU64 = AtomicU64::new(0);
-static SD_PCID: AtomicU16 = AtomicU16::new(0);
-static SD_START: AtomicU64 = AtomicU64::new(0);
-static SD_END: AtomicU64 = AtomicU64::new(0);
-static SD_GEN: AtomicU64 = AtomicU64::new(0);
-static SD_PENDING: AtomicU32 = AtomicU32::new(0);
-
-/// Handle `TLB_SHOOTDOWN_VEC` IPI (runs in IRQ context with IRQs disabled).
-pub fn tlb_shootdown_ipi() {
-    let pml4 = SD_PML4.load(Ordering::Acquire);
-    if pml4 != 0 {
-        let pc = gdt::percpu();
-        if pc.active_mm != 0 {
-            let cur_mm = unsafe { &*(pc.active_mm as *const Mm) };
-            if cur_mm.pml4 == pml4 {
-                let start = SD_START.load(Ordering::Relaxed);
-                let end = SD_END.load(Ordering::Relaxed);
-                if end > start && (end - start) <= (TLB_SINGLE_PAGE_CEILING as u64) * 4096 {
-                    let mut a = start;
-                    while a < end {
-                        unsafe { cpu::invlpg(a) };
-                        a += 4096;
-                    }
-                } else {
-                    flush_all();
-                }
-                let pcid = SD_PCID.load(Ordering::Relaxed);
-                if pcid != 0 {
-                    let tgen = SD_GEN.load(Ordering::Relaxed);
-                    pc.pcid_gen[(pcid as usize) & 63] = ((pcid as u64) << 48) | (tgen & 0x0000_ffff_ffff_ffff);
-                }
-            }
-        }
-    }
-    SD_PENDING.fetch_sub(1, Ordering::AcqRel);
-}
-
-/// Synchronize all target CPUs via serializing IPI (for `sys_membarrier`).
-pub fn membarrier_sync(private_only: bool) {
-    if smp::online_cpus() <= 1 { return }
-    let my_bit = 1u64 << gdt::cpu_id();
-    let targets = if private_only {
-        crate::task::current().mm_ref().active_cpus.load(Ordering::SeqCst) & !my_bit
-    } else {
-        smp::online_mask() & !my_bit
-    };
-    if targets == 0 { return }
-    let _g = SHOOTDOWN_LOCK.lock();
-    let targets = if private_only {
-        crate::task::current().mm_ref().active_cpus.load(Ordering::SeqCst) & !my_bit
-    } else {
-        smp::online_mask() & !my_bit
-    };
-    if targets == 0 { return }
-    SD_PML4.store(0, Ordering::Release);
-    SD_PENDING.store(targets.count_ones(), Ordering::Release);
-    crate::irq::send_ipi_mask(targets, crate::irq::TLB_SHOOTDOWN_VEC);
-    wait_sd_pending("membarrier", targets);
-}
-
-#[inline]
-fn wait_sd_pending(kind: &'static str, targets: u64) {
-    let mut spins = 0u32;
-    let mut start_tsc = 0u64;
-    while SD_PENDING.load(Ordering::Acquire) != 0 {
-        cpu::pause();
-        spins = spins.wrapping_add(1);
-        if (spins & 0x3ff) == 0 && !smp::is_panicking() {
-            let khz = crate::time::tsc_khz();
-            if khz > 0 {
-                let now = cpu::rdtsc();
-                if start_tsc == 0 {
-                    start_tsc = now;
-                } else if now.saturating_sub(start_tsc) > khz.saturating_mul(5_000) {
-                    panic!(
-                        "TLB shootdown ({}) timeout on CPU {}: targets={:#x} pending={}",
-                        kind, gdt::cpu_id_safe(), targets, SD_PENDING.load(Ordering::Relaxed)
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// Switch this CPU's CR3 and `active_cpus` bitmask to `next` (IRQs must be disabled).
-#[inline]
-pub fn switch_mm_noirq(next: &Mm) {
-    let pc = gdt::percpu();
-    let next_ptr = next as *const Mm as u64;
-    if pc.active_mm == next_ptr { return }
-    let is_smp = smp::online_cpus() > 1;
-    if is_smp {
-        let my_bit = 1u64 << pc.cpu_id;
-        if pc.active_mm != 0 {
-            unsafe { (&*(pc.active_mm as *const Mm)).active_cpus.fetch_and(!my_bit, Ordering::SeqCst); }
-        }
-        next.active_cpus.fetch_or(my_bit, Ordering::SeqCst);
-    }
-    pc.active_mm = next_ptr;
-    let pcid = next.pcid;
-    let tgen = next.tlb_gen.load(if is_smp { Ordering::SeqCst } else { Ordering::Relaxed });
-    let want = ((pcid as u64) << 48) | (tgen & 0x0000_ffff_ffff_ffff);
-    let slot = &mut pc.pcid_gen[(pcid as usize) & 63];
-    if pcid != 0 && *slot == want {
-        unsafe { cpu::write_cr3(next.cr3() | paging::CR3_NOFLUSH) };
-    } else {
-        unsafe { cpu::write_cr3(next.cr3()) };
-        if pcid != 0 { *slot = want; }
-    }
-}
-
-/// Detach this CPU from any user `Mm` and switch CR3 to `kernel_pml4`.
-#[inline]
-pub fn switch_to_kernel_mm() {
-    let irq = cpu::irq_save();
-    let pc = gdt::percpu();
-    if pc.active_mm != 0 {
-        if smp::online_cpus() > 1 {
-            let my_bit = 1u64 << pc.cpu_id;
-            unsafe { (&*(pc.active_mm as *const Mm)).active_cpus.fetch_and(!my_bit, Ordering::SeqCst); }
-        }
-        pc.active_mm = 0;
-    }
-    let kcr3 = paging::kernel_pml4();
-    if (cpu::read_cr3() & ADDR_MASK) != kcr3 {
-        unsafe { cpu::write_cr3(kcr3 | paging::CR3_NOFLUSH) };
-    }
-    cpu::irq_restore(irq);
-}
 
 static ZERO_PFN: crate::sync::Once<usize> = crate::sync::Once::new();
 pub fn init() {
@@ -236,7 +98,7 @@ impl Mm {
             pcid: paging::alloc_pcid(),
             active_cpus: AtomicU64::new(0),
             tlb_gen: AtomicU64::new(base_gen),
-            inner: RawRwLock::new(MmInner {
+            inner: SleepRwLock::new(MmInner {
                 vmas: BTreeMap::new(), brk_start: 0, brk: 0, mmap_base: 0x7f00_0000_0000,
                 free_hint: 0x7f00_0000_0000,
                 exe: None, exe_path: Vec::new(), arg: (0, 0), env: (0, 0),
@@ -250,46 +112,6 @@ impl Mm {
         let irq = cpu::irq_save();
         switch_mm_noirq(self);
         cpu::irq_restore(irq);
-    }
-
-    /// Bump `tlb_gen`, update local CPU's cached PCID gen, and shoot down remote
-    /// CPUs currently running this `Mm`. Caller must have IRQs enabled (never hold
-    /// an IRQ-disabling `SpinLock`).
-    #[inline]
-    fn shootdown_others(&self, start: u64, end: u64) {
-        if smp::online_cpus() <= 1 { return }
-        let new_gen = self.tlb_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        // Update this CPU's PCID gen cache so switching back won't spuriously flush
-        if self.pcid != 0 {
-            let irq = cpu::irq_save();
-            let pc = gdt::percpu();
-            if pc.active_mm == self as *const Mm as u64 {
-                pc.pcid_gen[(self.pcid as usize) & 63] =
-                    ((self.pcid as u64) << 48) | (new_gen & 0x0000_ffff_ffff_ffff);
-            }
-            cpu::irq_restore(irq);
-        }
-        let my_bit = 1u64 << gdt::cpu_id();
-        if (self.active_cpus.load(Ordering::SeqCst) & !my_bit) == 0 { return }
-        self.shootdown_others_slow(start, end, new_gen);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn shootdown_others_slow(&self, start: u64, end: u64, new_gen: u64) {
-        let _ps = crate::prof::span(crate::prof::P::TlbShootdown);
-        let _g = SHOOTDOWN_LOCK.lock();
-        let my_bit = 1u64 << gdt::cpu_id();
-        let targets = self.active_cpus.load(Ordering::SeqCst) & !my_bit;
-        if targets == 0 { return }
-        SD_PML4.store(self.pml4, Ordering::Relaxed);
-        SD_PCID.store(self.pcid, Ordering::Relaxed);
-        SD_START.store(start, Ordering::Relaxed);
-        SD_END.store(end, Ordering::Relaxed);
-        SD_GEN.store(new_gen, Ordering::Relaxed);
-        SD_PENDING.store(targets.count_ones(), Ordering::Release);
-        crate::irq::send_ipi_mask(targets, crate::irq::TLB_SHOOTDOWN_VEC);
-        wait_sd_pending("shootdown", targets);
     }
 
     /// Copy-on-write duplicate for fork.
@@ -464,13 +286,14 @@ impl Mm {
         if len == 0 { return Err(EINVAL) }
         let len = (len + 4095) & !4095;
         let mut dirty = Vec::new();
+        let mut removed_vmas = Vec::new();
         let start = {
             let mut inner = self.inner.write();
             let start = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
                 if addr & 4095 != 0 || addr + len > USER_END { return Err(EINVAL) }
                 if flags & MAP_FIXED_NOREPLACE != 0 && !is_free(&inner.vmas, addr, addr + len) { return Err(EEXIST) }
                 dirty = Self::collect_dirty_in_range(self.pml4, &inner, addr, addr + len);
-                self.unmap_locked(&mut inner, addr, len);
+                self.unmap_locked(&mut inner, addr, len, &mut removed_vmas);
                 addr
             } else if flags & MAP_32BIT != 0 {
                 Self::get_unmapped_32bit(&inner, len, addr & !4095)?
@@ -483,6 +306,9 @@ impl Mm {
             inner.vmas.insert(start, vma);
             start
         };
+        // Drop unmapped VMAs (and any last Arc<dyn Inode> / DmaBuf / NvGem refs)
+        // strictly OUTSIDE `self.inner.write()` so Drop never sleeps under Mm lock.
+        drop(removed_vmas);
         if flags & MAP_POPULATE != 0 {
             for a in (start..start + len).step_by(PAGE_SIZE) { let _ = self.fault(a, false, false); }
         }
@@ -494,12 +320,14 @@ impl Mm {
         if addr & 4095 != 0 || len == 0 || addr >= USER_END { return Err(EINVAL) }
         let len = len.checked_add(4095).ok_or(EINVAL)? & !4095;
         if len > USER_END - addr { return Err(EINVAL) }
+        let mut removed_vmas = Vec::new();
         let dirty = {
             let mut inner = self.inner.write();
             let d = Self::collect_dirty_in_range(self.pml4, &inner, addr, addr + len);
-            self.unmap_locked(&mut inner, addr, len);
+            self.unmap_locked(&mut inner, addr, len, &mut removed_vmas);
             d
         };
+        drop(removed_vmas);
         if !dirty.is_empty() { let _ = Self::flush_dirty(dirty); }
         Ok(())
     }
@@ -518,15 +346,17 @@ impl Mm {
         inner.vmas.insert(a, right);
     }
 
-    fn unmap_locked(&self, inner: &mut MmInner, start: u64, len: u64) {
+    fn unmap_locked(&self, inner: &mut MmInner, start: u64, len: u64, removed: &mut Vec<Vma>) {
         let end = start + len;
         if end <= inner.mmap_base && end > inner.free_hint {
             inner.free_hint = end;
         }
-        // Fast path: exact single-VMA unmap (common case for munmap) — zero split, zero heap alloc.
+        // Fast path: exact single-VMA unmap (common case for munmap) — zero split.
         if let Some(v) = inner.vmas.get(&start) {
             if v.end == end {
-                inner.vmas.remove(&start);
+                if let Some(old) = inner.vmas.remove(&start) {
+                    if old.file.is_some() { removed.push(old); }
+                }
                 self.zap_range(start, end);
                 return;
             }
@@ -534,7 +364,9 @@ impl Mm {
         Self::split_at(inner, start);
         Self::split_at(inner, end);
         while let Some((&k, _)) = inner.vmas.range(start..end).next() {
-            inner.vmas.remove(&k);
+            if let Some(old) = inner.vmas.remove(&k) {
+                if old.file.is_some() { removed.push(old); }
+            }
         }
         self.zap_range(start, end);
     }
@@ -607,7 +439,12 @@ impl Mm {
                 inner.vmas.insert(old_end, Vma { start: old_end, end: new_end, prot: PROT_READ | PROT_WRITE, flags: MAP_PRIVATE, file: None, pgoff: 0, name: VmaName::Heap });
             }
         } else if new_end < old_end {
-            self.unmap_locked(&mut inner, new_end, old_end - new_end);
+            let mut removed_vmas = Vec::new();
+            self.unmap_locked(&mut inner, new_end, old_end - new_end, &mut removed_vmas);
+            inner.brk = new;
+            drop(inner);
+            drop(removed_vmas);
+            return new;
         }
         inner.brk = new;
         new
@@ -1683,8 +1520,6 @@ fn put_huge(e: u64) {
     let pfn = ((e & paging::HUGE_ADDR_MASK) >> 12) as usize;
     frame::put_huge(pfn);
 }
-
-pub fn flush_all() { unsafe { cpu::write_cr3(cpu::read_cr3()) } }
 
 /// #PF entry.
 pub fn page_fault(f: &mut TrapFrame) {

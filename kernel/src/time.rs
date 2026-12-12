@@ -150,9 +150,20 @@ pub fn set_net_deadline(ns: u64) {
 #[inline]
 pub fn set_slice_end(ns: u64) {
     let pc = crate::arch::gdt::percpu();
-    if ns == u64::MAX && pc.slice_end.load(Ordering::Relaxed) == u64::MAX { return }
+    let armed = pc.timer_armed.load(Ordering::Relaxed);
+    if ns == u64::MAX && pc.slice_end.load(Ordering::Relaxed) == u64::MAX {
+        // When running a sole task (`slice_end == u64::MAX`), ensure the 2s
+        // per-CPU watchdog heartbeat timer is armed if currently disarmed.
+        if armed == u64::MAX
+            && WATCHDOG_ENABLED.load(Ordering::Relaxed)
+            && (pc.cpu_id <= 1 || pc.watchdog_ns.load(Ordering::Relaxed) != 0)
+        {
+            reprogram_local();
+        }
+        return;
+    }
     pc.slice_end.store(ns, Ordering::Relaxed);
-    if ns < pc.timer_armed.load(Ordering::Relaxed) {
+    if ns < armed || (armed == u64::MAX && WATCHDOG_ENABLED.load(Ordering::Relaxed)) {
         reprogram_local();
     }
 }
@@ -171,12 +182,29 @@ static WATCHDOG_RSP: AtomicU64 = AtomicU64::new(0);
 static WATCHDOG_RBP: AtomicU64 = AtomicU64::new(0);
 static WATCHDOG_RFLAGS: AtomicU64 = AtomicU64::new(0);
 static WATCHDOG_BT: [AtomicU64; WATCHDOG_BT_DEPTH] = [const { AtomicU64::new(0) }; WATCHDOG_BT_DEPTH];
+/// Per-CPU strike-1 timestamp: requires 2 consecutive watchdog intervals with
+/// the same stale `watchdog_ns` (plus a diagnostic `TIMER_VEC` nudge on strike 1)
+/// before declaring a fatal HARD LOCKUP, preventing single-tick glitches from
+/// crashing a healthy desktop while still catching genuine IRQ-off deadlocks.
+static WATCHDOG_STRIKES: [AtomicU64; crate::arch::smp::MAX_CPUS] = [const { AtomicU64::new(0) }; crate::arch::smp::MAX_CPUS];
 
 /// Arm the cross-CPU hard-lockup watchdog once SMP APs are running.
+///
+/// Ownership invariant: after `enable_watchdog()`, each logical CPU `c` is the
+/// sole writer of `percpu(c).watchdog_ns`:
+/// - `0` means CPU `c >= 2` is parked in `idle_loop()` (watchdog disarmed).
+/// - `> 0` means CPU `c` is active (or is a permanent watcher `c <= 1`) and
+///   last proved liveness at that monotonic nanosecond timestamp.
+///
+/// Decoupling the watchdog from `sched::IDLE_CPUS` eliminates false hard-lockup
+/// panics when a remote waker eagerly clears `IDLE_CPUS` before a long-idle
+/// core (e.g. an E-core parked in `mwait`) has woken up and refreshed its clock.
 pub fn enable_watchdog() {
-    let t = now();
+    let t = now().max(1);
     let n = crate::arch::smp::online_cpus() as usize;
-    for c in 0..n {
+    // Arm the two permanent mutual watcher CPUs (0 and 1); CPUs 2..n start
+    // parked in `idle_loop()` with `watchdog_ns == 0` and self-arm upon wakeup.
+    for c in 0..n.min(2) {
         let p = crate::arch::smp::percpu_of(c);
         if !p.is_null() {
             unsafe { (*p).watchdog_ns.store(t, Ordering::Release); }
@@ -187,6 +215,52 @@ pub fn enable_watchdog() {
     // Kick CPU 1 once so its 2 s watchdog timer is armed and can detect a CPU 0 hard lockup.
     if n > 1 {
         crate::irq::send_ipi(crate::arch::smp::apic_id_of(1), crate::irq::TIMER_VEC);
+    }
+}
+
+/// Disarm this CPU's watchdog right before parking in `idle_loop()` (IRQs disabled).
+/// Permanent watchers (CPUs 0 and 1) stay armed and keep ticking every 2 s.
+#[inline]
+pub fn watchdog_enter_idle() {
+    let pc = crate::arch::gdt::percpu();
+    if pc.cpu_id >= 2 {
+        pc.watchdog_ns.store(0, Ordering::Release);
+    }
+}
+
+/// Arm this CPU's watchdog with a fresh timestamp and ensure its 2 s LAPIC
+/// heartbeat timer is programmed before leaving `idle_loop()` to run tasks.
+#[inline]
+pub fn watchdog_exit_idle() {
+    let pc = crate::arch::gdt::percpu();
+    if pc.cpu_id >= 2 && WATCHDOG_ENABLED.load(Ordering::Relaxed) {
+        pc.watchdog_ns.store(now().max(1), Ordering::Release);
+        if pc.timer_armed.load(Ordering::Relaxed) == u64::MAX {
+            reprogram_local();
+        }
+    }
+}
+
+/// Temporarily arm the watchdog while servicing an IRQ on an otherwise-idle
+/// CPU (`c >= 2`) so a hard lockup inside an interrupt handler is still caught.
+/// Returns `true` if `watchdog_irq_exit` must disarm it again on return.
+#[inline]
+pub fn watchdog_irq_enter() -> bool {
+    if !WATCHDOG_ENABLED.load(Ordering::Relaxed) { return false }
+    let pc = crate::arch::gdt::percpu();
+    if pc.cpu_id >= 2 && pc.watchdog_ns.load(Ordering::Relaxed) == 0 {
+        pc.watchdog_ns.store(now().max(1), Ordering::Release);
+        return true;
+    }
+    false
+}
+
+/// Restore the disarmed idle watchdog state after an IRQ on an idle CPU finishes.
+#[inline]
+pub fn watchdog_irq_exit(was_idle: bool) {
+    if was_idle {
+        let pc = crate::arch::gdt::percpu();
+        pc.watchdog_ns.store(0, Ordering::Release);
     }
 }
 
@@ -237,21 +311,54 @@ pub fn print_watchdog_snapshot() {
     }
 }
 
+/// Send a diagnostic NMI to `cpu` and wait up to 100 ms for it to capture its
+/// RIP/RSP/RBP/RFLAGS and 12-frame backtrace (printed automatically on panic).
+pub fn capture_cpu_nmi(cpu: usize) {
+    if cpu >= crate::arch::smp::online_cpus() as usize { return }
+    if WATCHDOG_TARGET_CPU.compare_exchange(u32::MAX, cpu as u32, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+        WATCHDOG_DONE.store(false, Ordering::Release);
+        crate::irq::send_nmi(crate::arch::smp::apic_id_of(cpu));
+        let wait_end = now().saturating_add(100_000_000);
+        while !WATCHDOG_DONE.load(Ordering::Acquire) && now() < wait_end {
+            cpu::pause();
+        }
+    }
+}
+
 fn watchdog_check(now_ns: u64, my_cpu: usize) {
     if !WATCHDOG_ENABLED.load(Ordering::Relaxed) || crate::arch::smp::is_panicking() { return }
     let n = crate::arch::smp::online_cpus() as usize;
     if n <= 1 { return }
     for c in 0..n {
         if c == my_cpu { continue }
-        if crate::task::sched::is_cpu_idle(c) { continue }
         let p = crate::arch::smp::percpu_of(c);
         if p.is_null() { continue }
         let last = unsafe { (*p).watchdog_ns.load(Ordering::Acquire) };
-        if last == 0 { continue }
+        if last == 0 {
+            if WATCHDOG_STRIKES[c].load(Ordering::Relaxed) != 0 {
+                WATCHDOG_STRIKES[c].store(0, Ordering::Relaxed);
+            }
+            continue;
+        }
         let age = now_ns.saturating_sub(last);
         if age > WATCHDOG_TIMEOUT_NS {
-            // Re-check idle after observing stale timestamp to rule out exit-idle race
-            if crate::task::sched::is_cpu_idle(c) { continue }
+            // Re-read once to rule out a concurrent disarm-to-idle or refresh.
+            let last2 = unsafe { (*p).watchdog_ns.load(Ordering::Acquire) };
+            if last2 == 0 || now_ns.saturating_sub(last2) <= WATCHDOG_TIMEOUT_NS {
+                WATCHDOG_STRIKES[c].store(0, Ordering::Relaxed);
+                continue;
+            }
+            // Strike 1: nudge with TIMER_VEC so a missed LAPIC deadline self-heals
+            // and wait one more watchdog tick before panicking.
+            if WATCHDOG_STRIKES[c].load(Ordering::Relaxed) != last2 {
+                WATCHDOG_STRIKES[c].store(last2, Ordering::Relaxed);
+                crate::println!(
+                    "ferrite: watchdog: CPU {} stalled {} ms (strike 1/2), nudging",
+                    c, age / 1_000_000
+                );
+                crate::irq::send_ipi(crate::arch::smp::apic_id_of(c), crate::irq::TIMER_VEC);
+                continue;
+            }
             if WATCHDOG_TARGET_CPU.compare_exchange(u32::MAX, c as u32, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
                 WATCHDOG_DONE.store(false, Ordering::Release);
                 crate::irq::send_nmi(crate::arch::smp::apic_id_of(c));
@@ -268,6 +375,8 @@ fn watchdog_check(now_ns: u64, my_cpu: usize) {
                 );
             }
             return;
+        } else if WATCHDOG_STRIKES[c].load(Ordering::Relaxed) != 0 {
+            WATCHDOG_STRIKES[c].store(0, Ordering::Relaxed);
         }
     }
 }
@@ -277,6 +386,10 @@ fn watchdog_check(now_ns: u64, my_cpu: usize) {
 /// resulting early interrupt is harmless and far cheaper than an MSR write (a VM
 /// exit under KVM) on every context switch.
 fn reprogram_local() {
+    reprogram_local_inner(false);
+}
+
+fn reprogram_local_inner(from_idle_irq: bool) {
     let irq = cpu::irq_save();
     let pc = crate::arch::gdt::percpu();
     let mut next = pc.slice_end.load(Ordering::Relaxed);
@@ -287,7 +400,7 @@ fn reprogram_local() {
         let cid = pc.cpu_id as usize;
         let need_wd = cid == 0
             || (cid == 1 && crate::arch::smp::online_cpus() > 1)
-            || !crate::task::sched::is_cpu_idle(cid);
+            || (!from_idle_irq && pc.watchdog_ns.load(Ordering::Relaxed) != 0);
         if need_wd {
             next = next.min(now().saturating_add(WATCHDOG_TICK_NS));
         }
@@ -304,12 +417,153 @@ fn reprogram_local() {
     cpu::irq_restore(irq);
 }
 
-pub fn timer_irq() {
+/// CPU accounting states stored in `PerCpu::acct_state`.
+pub const ACCT_IDLE: u32 = 0;
+pub const ACCT_SYS: u32 = 1;
+pub const ACCT_USER: u32 = 2;
+
+// Linux fixed-point loadavg (11 fractional bits: FIXED_1 = 2048, sampled every 5s)
+const LOAD_FIXED_1: u64 = 1 << 11;
+const LOAD_EXP_1: u64 = 1884;  // 1/exp(5s/1m)
+const LOAD_EXP_5: u64 = 2014;  // 1/exp(5s/5m)
+const LOAD_EXP_15: u64 = 2037; // 1/exp(5s/15m)
+static LOAD_AVG: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static LAST_LOAD_NS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn charge_acct(pc: &crate::arch::gdt::PerCpu, now_ns: u64, state: u32) -> u64 {
+    let prev = pc.acct_last_ns.swap(now_ns, Ordering::Relaxed);
+    if prev == 0 || now_ns <= prev {
+        return 0;
+    }
+    let dt = now_ns - prev;
+    match state {
+        ACCT_IDLE => { pc.acct_idle_ns.fetch_add(dt, Ordering::Relaxed); }
+        ACCT_USER => { pc.acct_user_ns.fetch_add(dt, Ordering::Relaxed); }
+        _ => { pc.acct_sys_ns.fetch_add(dt, Ordering::Relaxed); }
+    }
+    dt
+}
+
+#[inline]
+pub fn acct_enter_idle() {
+    let now_ns = now();
+    let pc = crate::arch::gdt::percpu();
+    let prev_state = pc.acct_state.swap(ACCT_IDLE, Ordering::Relaxed);
+    charge_acct(pc, now_ns, prev_state);
+}
+
+#[inline]
+pub fn acct_exit_idle() {
+    let now_ns = now();
+    let pc = crate::arch::gdt::percpu();
+    let prev_state = pc.acct_state.swap(ACCT_SYS, Ordering::Relaxed);
+    charge_acct(pc, now_ns, prev_state);
+}
+
+/// Account elapsed runtime on context switch and transition to next task's state.
+/// Note: per-task `utime_ns` is owned exclusively by `sched::schedule` (in sync
+/// with `last_sched_in` for `CLOCK_THREAD_CPUTIME_ID`), so `acct_switch` only
+/// updates per-CPU `/proc/stat` counters.
+#[inline]
+pub fn acct_switch(next_is_idle: bool, next_is_user: bool, now_ns: u64) {
+    let pc = crate::arch::gdt::percpu();
+    pc.acct_ctxt.fetch_add(1, Ordering::Relaxed);
+    let next_state = if next_is_idle { ACCT_IDLE } else if next_is_user { ACCT_USER } else { ACCT_SYS };
+    let prev_state = pc.acct_state.swap(next_state, Ordering::Relaxed);
+    let _ = charge_acct(pc, now_ns, prev_state);
+}
+
+/// Snapshot `(user_ns, sys_ns, idle_ns, irq_ns, ctxt, intr)` for CPU `c`,
+/// folding in any live in-flight delta since `acct_last_ns`.
+pub fn cpu_acct_snapshot(c: usize, now_ns: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let p = crate::arch::smp::percpu_of(c);
+    let pc: &crate::arch::gdt::PerCpu = if !p.is_null() {
+        unsafe { &*p }
+    } else if c == 0 {
+        crate::arch::gdt::percpu()
+    } else {
+        return (0, 0, now_ns, 0, 0, 0);
+    };
+    let mut u = pc.acct_user_ns.load(Ordering::Relaxed);
+    let mut s = pc.acct_sys_ns.load(Ordering::Relaxed);
+    let mut i = pc.acct_idle_ns.load(Ordering::Relaxed);
+    let q = pc.acct_irq_ns.load(Ordering::Relaxed);
+    let ctxt = pc.acct_ctxt.load(Ordering::Relaxed);
+    let intr = pc.acct_intr.load(Ordering::Relaxed);
+    let last = pc.acct_last_ns.load(Ordering::Relaxed);
+    let st = pc.acct_state.load(Ordering::Relaxed);
+    let live = if last == 0 {
+        now_ns.saturating_sub(u + s + i + q)
+    } else {
+        now_ns.saturating_sub(last)
+    };
+    match st {
+        ACCT_IDLE => i += live,
+        ACCT_USER => u += live,
+        _ => s += live,
+    }
+    (u, s, i, q, ctxt, intr)
+}
+
+/// Return current `(1m, 5m, 15m)` load averages scaled by 100 (for `X.YY` formatting).
+pub fn loadavg_centi() -> (u64, u64, u64) {
+    let to_centi = |v: u64| ((v * 100) + (LOAD_FIXED_1 / 2)) >> 11;
+    (
+        to_centi(LOAD_AVG[0].load(Ordering::Relaxed)),
+        to_centi(LOAD_AVG[1].load(Ordering::Relaxed)),
+        to_centi(LOAD_AVG[2].load(Ordering::Relaxed)),
+    )
+}
+
+fn update_loadavg(now_ns: u64) {
+    let last = LAST_LOAD_NS.load(Ordering::Relaxed);
+    if now_ns.saturating_sub(last) < 5_000_000_000 {
+        return;
+    }
+    if LAST_LOAD_NS
+        .compare_exchange(last, now_ns, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let active = (crate::task::sched::nr_active() as u64) * LOAD_FIXED_1;
+    let calc = |prev: u64, exp: u64| -> u64 {
+        let v = prev * exp + active * (LOAD_FIXED_1 - exp);
+        (v + (LOAD_FIXED_1 / 2)) >> 11
+    };
+    LOAD_AVG[0].store(calc(LOAD_AVG[0].load(Ordering::Relaxed), LOAD_EXP_1), Ordering::Relaxed);
+    LOAD_AVG[1].store(calc(LOAD_AVG[1].load(Ordering::Relaxed), LOAD_EXP_5), Ordering::Relaxed);
+    LOAD_AVG[2].store(calc(LOAD_AVG[2].load(Ordering::Relaxed), LOAD_EXP_15), Ordering::Relaxed);
+}
+
+pub fn timer_irq(from_idle: bool, from_user: bool) {
     let now = now();
     let pc = crate::arch::gdt::percpu();
     pc.timer_armed.store(u64::MAX, Ordering::Relaxed);
-    pc.watchdog_ns.store(now, Ordering::Release);
+    if !from_idle {
+        pc.watchdog_ns.store(now.max(1), Ordering::Release);
+    }
+    // Sample per-CPU thermal sensor (throttled to 500ms; no-op when unsupported)
+    crate::hwmon::sample_this_cpu(now);
+    // Tickless CPU accounting update: attribute elapsed time to idle/user/sys
+    let cur_state = if from_idle || pc.current == pc.idle {
+        ACCT_IDLE
+    } else if from_user {
+        ACCT_USER
+    } else {
+        ACCT_SYS
+    };
+    pc.acct_state.store(cur_state, Ordering::Relaxed);
+    let dt = charge_acct(pc, now, cur_state);
+    if dt > 0 && cur_state == ACCT_SYS && pc.current != 0 && pc.current != pc.idle {
+        let cur = unsafe { &*(pc.current as *const crate::task::Task) };
+        if cur.tid != 0 {
+            cur.stime_ns.fetch_add(dt, Ordering::Relaxed);
+        }
+    }
     if pc.cpu_id == 0 {
+        update_loadavg(now);
         crate::vdso::tick(now);
         loop {
             let f = {
@@ -339,7 +593,7 @@ pub fn timer_irq() {
         pc.slice_end.store(u64::MAX, Ordering::Relaxed);
         crate::task::sched::set_need_resched();
     }
-    reprogram_local();
+    reprogram_local_inner(from_idle);
 }
 
 /// Render a Linux-compatible `/proc/timer_list` snapshot (`Timer List Version`,

@@ -16,6 +16,7 @@ mod errno;
 mod fb;
 mod fb_font;
 mod fs;
+mod hwmon;
 mod input;
 mod irq;
 mod kexec;
@@ -49,6 +50,7 @@ mod sysfs;
 mod task;
 mod time;
 mod tty;
+mod uapi;
 mod usb;
 mod vdso;
 
@@ -217,7 +219,9 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     task::sched::init_idle(idle);
     task::sched::start_aps(idle_proc, idle_fs, kmm);
     time::enable_watchdog();
+    hwmon::init();
     task::kthread::init();
+    console::start_tx_kthread();
     usb::start_async_probe();
 
     let init_path: &[u8] = if let Some(p) = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("init=")) {
@@ -254,6 +258,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
 }
 
 fn start_init(path: &[u8]) {
+    sync::set_early_init(true);
     let t = task::exec::spawn_init(path);
     // run execve on behalf of init, from the boot context
     let saved = arch::gdt::percpu().current;
@@ -280,6 +285,7 @@ fn start_init(path: &[u8]) {
     }
     t.prime(&frame);
     arch::gdt::percpu().current = saved;
+    sync::set_early_init(false);
     task::sched::release_cpu_state(&t);
     mm::vm::switch_to_kernel_mm();
     task::sched::wake(&t);

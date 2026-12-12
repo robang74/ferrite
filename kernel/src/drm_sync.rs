@@ -1,6 +1,7 @@
 //! Linux DRM Syncobj + Timeline Syncobj (`DRM_IOCTL_SYNCOBJ_*`, `0xC0..=0xCA`)
 //! and `sync_file` FD (`poll`, `SYNC_IOC_MERGE`, `SYNC_IOC_FILE_INFO`) for modern
 //! explicit synchronization (`wlroots` / Wayland `linux-drm-syncobj-v1`, Vulkan,
+#![deny(unsafe_code)]
 //! `libEGL_nvidia`, and `nvidia-drm`).
 use alloc::{
     collections::BTreeMap,
@@ -192,16 +193,18 @@ impl SyncObj {
 
     pub fn add_point(self: &Arc<Self>, point: u64, fence: Arc<DrmFence>) {
         let already = fence.is_signaled();
-        let mut s = self.st.lock();
-        if point == 0 {
-            s.binary = Some(fence.clone());
-        } else {
-            if already && point > s.signaled_point {
-                s.signaled_point = point;
+        let replaced = {
+            let mut s = self.st.lock();
+            if point == 0 {
+                s.binary.replace(fence.clone())
+            } else {
+                if already && point > s.signaled_point {
+                    s.signaled_point = point;
+                }
+                s.timeline.insert(point, fence.clone())
             }
-            s.timeline.insert(point, fence.clone());
-        }
-        drop(s);
+        };
+        drop(replaced);
         if already {
             self.wq.wake_all();
         } else {
@@ -220,9 +223,10 @@ impl SyncObj {
     }
 
     pub fn signal_point(&self, point: u64) {
-        // Collect fences to signal while holding `st`, then drop `st` BEFORE
-        // calling `f.signal()` because `add_point` callbacks re-acquire `st`.
+        // Collect fences to signal and replaced fences while holding `st`, then
+        // drop `st` BEFORE signaling or dropping old fences.
         let mut to_signal: Vec<Arc<DrmFence>> = Vec::new();
+        let mut replaced: Option<Arc<DrmFence>> = None;
         {
             let mut s = self.st.lock();
             if point == 0 {
@@ -238,9 +242,10 @@ impl SyncObj {
                         to_signal.push(f.clone());
                     }
                 }
-                s.timeline.insert(point, DrmFence::new(true));
+                replaced = s.timeline.insert(point, DrmFence::new(true));
             }
         }
+        drop(replaced);
         for f in to_signal {
             f.signal();
         }
@@ -248,10 +253,13 @@ impl SyncObj {
     }
 
     pub fn reset(&self) {
-        let mut s = self.st.lock();
-        s.binary = None;
-        s.timeline.clear();
-        s.signaled_point = 0;
+        let (old_bin, old_tl) = {
+            let mut s = self.st.lock();
+            s.signaled_point = 0;
+            (s.binary.take(), core::mem::take(&mut s.timeline))
+        };
+        drop(old_bin);
+        drop(old_tl);
     }
 
     pub fn find_fence(&self, point: u64) -> Option<Arc<DrmFence>> {

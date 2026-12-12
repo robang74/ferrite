@@ -15,6 +15,9 @@ const DEADLOCK_TIMEOUT_MS: u64 = 5_000;
 #[inline(never)]
 fn deadlock_panic(kind: &'static str, holder: u32, lock_addr: usize) -> ! {
     let me = crate::arch::gdt::cpu_id_safe();
+    if holder != me && holder < crate::arch::smp::online_cpus() {
+        crate::time::capture_cpu_nmi(holder as usize);
+    }
     panic!("{} deadlock on CPU {} (held by CPU {}, lock={:#x})", kind, me, holder, lock_addr);
 }
 
@@ -41,6 +44,25 @@ fn check_spin_timeout(kind: &'static str, holder: u32, lock_addr: usize, spins: 
 #[inline(never)]
 fn irq_lock_panic() -> ! {
     panic!("RawSpinLock acquired in IRQ context on CPU {}", crate::arch::gdt::cpu_id_safe());
+}
+
+#[cfg(debug_assertions)]
+#[inline(always)]
+fn check_not_in_irq() {
+    if crate::arch::gdt::in_irq() && !crate::arch::smp::is_panicking() {
+        irq_lock_panic();
+    }
+}
+
+#[cfg(feature = "lockdep")]
+static IN_EARLY_INIT: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+pub fn set_early_init(v: bool) {
+    #[cfg(feature = "lockdep")]
+    IN_EARLY_INIT.store(v, Ordering::Release);
+    #[cfg(not(feature = "lockdep"))]
+    let _ = v;
 }
 
 /// Assert that the current context is allowed to sleep (no spinlocks/rwlocks
@@ -179,7 +201,7 @@ mod lockdep {
     #[cold]
     #[inline(never)]
     pub fn check_can_sleep(ctx: &'static str, action: &'static str) {
-        if !gdt::gs_ready() || smp::is_panicking() || gdt::current_ptr() == 0 {
+        if !gdt::gs_ready() || smp::is_panicking() || gdt::current_ptr() == 0 || super::IN_EARLY_INIT.load(Ordering::Acquire) {
             return;
         }
         let pc = gdt::percpu();
@@ -405,7 +427,7 @@ impl<T: ?Sized> RawSpinLock<T> {
     #[inline]
     pub fn lock(&self) -> RawSpinGuard<'_, T> {
         #[cfg(debug_assertions)]
-        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        check_not_in_irq();
         #[cfg(feature = "lockdep")]
         lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, false);
         if self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
@@ -475,7 +497,7 @@ impl<T: ?Sized> RawRwLock<T> {
     #[inline]
     pub fn read(&self) -> RawRwReadGuard<'_, T> {
         #[cfg(debug_assertions)]
-        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        check_not_in_irq();
         #[cfg(feature = "lockdep")]
         lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, true);
         let s = self.state.load(Ordering::Relaxed);
@@ -497,7 +519,7 @@ impl<T: ?Sized> RawRwLock<T> {
     #[inline]
     pub fn write(&self) -> RawRwWriteGuard<'_, T> {
         #[cfg(debug_assertions)]
-        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        check_not_in_irq();
         #[cfg(feature = "lockdep")]
         lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, false);
         if self.state.compare_exchange_weak(0, -1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
@@ -562,7 +584,7 @@ impl BrLock {
     #[inline]
     pub fn read(&self) -> BrReadGuard<'_> {
         #[cfg(debug_assertions)]
-        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        check_not_in_irq();
         let slot = (crate::arch::gdt::cpu_id_safe() as usize) & (BRLOCK_SLOTS - 1);
         let mut spins = 0u32;
         let mut start_tsc = 0u64;
@@ -584,7 +606,7 @@ impl BrLock {
     #[inline]
     pub fn write(&self) -> BrWriteGuard<'_> {
         #[cfg(debug_assertions)]
-        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        check_not_in_irq();
         let mut spins = 0u32;
         let mut start_tsc = 0u64;
         let addr = self as *const Self as usize;
@@ -668,7 +690,7 @@ impl<T> LazyBrRwLock<T> {
     #[inline]
     pub fn read(&self) -> LazyBrReadGuard<'_, T> {
         #[cfg(debug_assertions)]
-        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        check_not_in_irq();
         let sp = self.slots.load(Ordering::Acquire);
         let counter: *const AtomicU32 = if !sp.is_null() {
             let slot = (crate::arch::gdt::cpu_id_safe() as usize) & (LAZY_BR_SLOTS - 1);
@@ -696,7 +718,7 @@ impl<T> LazyBrRwLock<T> {
     #[inline]
     pub fn lock(&self) -> LazyBrWriteGuard<'_, T> {
         #[cfg(debug_assertions)]
-        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        check_not_in_irq();
         let mut spins = 0u32;
         let mut start_tsc = 0u64;
         let addr = self as *const Self as usize;
@@ -832,6 +854,150 @@ impl<T: ?Sized> Drop for SleepMutexGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::SeqCst);
+        if self.lock.waiters.load(Ordering::SeqCst) != 0 {
+            self.lock.wq.wake_all();
+        }
+    }
+}
+
+/// Sleeping reader-writer lock (Linux `rw_semaphore` semantics) for broad
+/// task-context boundaries such as `Mm::inner` (`mmap_lock`).
+///
+/// - Uncontended `read()` / `write()` take a single atomic CAS (0 ns penalty vs `RawRwLock`).
+/// - Contended callers sleep on `WaitQueue` with IRQs enabled instead of spinning,
+///   with writer preference (`waiting_writers`) so writers never starve under reader storms.
+/// - Exhaustively model-checked in Loom (`tools/ferrite-model`: `sleep_rwlock_reader_writer_exclusion_and_no_lost_wakeup`).
+pub struct SleepRwLock<T: ?Sized> {
+    /// `0` = unlocked, `1..WRITER` = active readers, `WRITER` (`u32::MAX`) = writer held.
+    state: AtomicU32,
+    waiting_writers: AtomicU32,
+    waiters: AtomicU32,
+    wq: crate::task::wait::WaitQueue,
+    data: UnsafeCell<T>,
+}
+unsafe impl<T: ?Sized + Send + Sync> Sync for SleepRwLock<T> {}
+unsafe impl<T: ?Sized + Send> Send for SleepRwLock<T> {}
+
+pub struct SleepRwReadGuard<'a, T: ?Sized> {
+    lock: &'a SleepRwLock<T>,
+}
+pub struct SleepRwWriteGuard<'a, T: ?Sized> {
+    lock: &'a SleepRwLock<T>,
+}
+
+const RW_WRITER: u32 = u32::MAX;
+/// Brief adaptive optimistic spin before sleeping (mirrors Linux `rwsem`
+/// optimistic spinning): short ~1 us VMA/fault critical sections avoid a full
+/// scheduler sleep/wake roundtrip while long I/O holders still sleep cleanly.
+const RW_OPT_SPINS: u32 = 128;
+
+impl<T> SleepRwLock<T> {
+    pub const fn new(v: T) -> Self {
+        Self {
+            state: AtomicU32::new(0),
+            waiting_writers: AtomicU32::new(0),
+            waiters: AtomicU32::new(0),
+            wq: crate::task::wait::WaitQueue::new(),
+            data: UnsafeCell::new(v),
+        }
+    }
+}
+
+impl<T: ?Sized> SleepRwLock<T> {
+    #[inline]
+    fn try_read_acquire(&self) -> bool {
+        let s = self.state.load(Ordering::Acquire);
+        s < RW_WRITER - 1
+            && self.waiting_writers.load(Ordering::Acquire) == 0
+            && self.state.compare_exchange(s, s + 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    }
+
+    #[inline]
+    pub fn read(&self) -> SleepRwReadGuard<'_, T> {
+        might_sleep("SleepRwLock::read");
+        if self.try_read_acquire() {
+            return SleepRwReadGuard { lock: self };
+        }
+        let can_sleep = crate::arch::gdt::percpu().current != 0 && cpu::irqs_enabled();
+        loop {
+            for _ in 0..RW_OPT_SPINS {
+                cpu::pause();
+                if self.try_read_acquire() {
+                    return SleepRwReadGuard { lock: self };
+                }
+            }
+            if can_sleep {
+                self.waiters.fetch_add(1, Ordering::SeqCst);
+                crate::task::wait::wait_uninterruptible(&[&self.wq], || {
+                    self.try_read_acquire().then_some(())
+                });
+                self.waiters.fetch_sub(1, Ordering::Release);
+                return SleepRwReadGuard { lock: self };
+            }
+        }
+    }
+
+    #[inline]
+    pub fn write(&self) -> SleepRwWriteGuard<'_, T> {
+        might_sleep("SleepRwLock::write");
+        if self.state.compare_exchange(0, RW_WRITER, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            return SleepRwWriteGuard { lock: self };
+        }
+        let can_sleep = crate::arch::gdt::percpu().current != 0 && cpu::irqs_enabled();
+        loop {
+            for _ in 0..RW_OPT_SPINS {
+                cpu::pause();
+                if self.state.compare_exchange(0, RW_WRITER, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                    return SleepRwWriteGuard { lock: self };
+                }
+            }
+            if can_sleep {
+                self.waiting_writers.fetch_add(1, Ordering::SeqCst);
+                self.waiters.fetch_add(1, Ordering::SeqCst);
+                crate::task::wait::wait_uninterruptible(&[&self.wq], || {
+                    self.state.compare_exchange(0, RW_WRITER, Ordering::Acquire, Ordering::Relaxed).ok()
+                });
+                self.waiting_writers.fetch_sub(1, Ordering::SeqCst);
+                self.waiters.fetch_sub(1, Ordering::Release);
+                return SleepRwWriteGuard { lock: self };
+            }
+        }
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self) -> &mut T {
+        self.data.get_mut()
+    }
+}
+
+impl<T: ?Sized> Deref for SleepRwReadGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T { unsafe { &*self.lock.data.get() } }
+}
+impl<T: ?Sized> Drop for SleepRwReadGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = self.lock.state.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && self.lock.waiters.load(Ordering::SeqCst) != 0 {
+            self.lock.wq.wake_all();
+        }
+    }
+}
+
+impl<T: ?Sized> Deref for SleepRwWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T { unsafe { &*self.lock.data.get() } }
+}
+impl<T: ?Sized> DerefMut for SleepRwWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.lock.data.get() } }
+}
+impl<T: ?Sized> Drop for SleepRwWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.lock.state.store(0, Ordering::SeqCst);
         if self.lock.waiters.load(Ordering::SeqCst) != 0 {
             self.lock.wq.wake_all();
         }

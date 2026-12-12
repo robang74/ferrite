@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicUsize, Ordering};
 use crate::errno::*;
 use crate::mm::{frame, p2v};
-use crate::sync::{Once, SpinLock};
+use crate::sync::{Once, SleepMutex, SpinLock};
 use super::params::{self, Constraints, Hw};
 use super::pcm::{Backend, Meta, Ring, Setup, Substream, Trigger};
 use super::{Card, Pcm, PLAYBACK};
@@ -356,7 +356,7 @@ struct HdaStream {
     sd_base: u64,
     cad: u8,
     dac_nids: Vec<u16>,
-    corb: Arc<SpinLock<CorbRirb>>,
+    corb: Arc<SleepMutex<CorbRirb>>,
     bdl_pa: u64,
     bdl_va: *mut BdlEntry,
     hw: Hw,
@@ -458,6 +458,7 @@ impl Backend for HdaStream {
     fn trigger(&self, t: Trigger) -> KResult<()> {
         match t {
             Trigger::Start | Trigger::PauseRelease => {
+                fence(Ordering::Release);
                 let ctl = (STREAM_TAG << 20) | SD_CTL_RUN | SD_CTL_IOCE | SD_CTL_FEIE | SD_CTL_DEIE;
                 w32(self.sd_base, SD_CTL, ctl);
             }
@@ -648,7 +649,7 @@ fn probe_one(pci: &crate::pci::Dev) {
         sd_base,
         cad,
         dac_nids: dac_nids.clone(),
-        corb: Arc::new(SpinLock::new(cr)),
+        corb: Arc::new(SleepMutex::new(cr)),
         bdl_pa,
         bdl_va: p2v(bdl_pa) as *mut BdlEntry,
         hw,
@@ -660,10 +661,17 @@ fn probe_one(pci: &crate::pci::Dev) {
     stream.reset_sd();
     STREAMS.lock().push(stream.clone());
 
+    let (card_id, shortname) = match pci.vendor {
+        0x10de => ("NVidia", "HDA NVidia"),
+        0x1002 => ("Generic", "HD-Audio Generic"),
+        _ => ("Intel", "HDA Intel PCH"),
+    };
     let card_no = super::next_card_number();
     let meta = Meta {
         card: card_no,
         device: 0,
+        subdevice: 0,
+        subdevices_count: 1,
         stream: PLAYBACK,
         id: "HDA Generic".into(),
         name: "HDA Generic Analog".into(),
@@ -680,14 +688,14 @@ fn probe_one(pci: &crate::pci::Dev) {
         name: "HDA Generic Analog".into(),
         dev_class: 0,
         dev_subclass: 0,
-        streams: [Some(sub), None],
+        streams: [alloc::vec![sub], Vec::new()],
     };
     super::register_card(Card {
         number: card_no,
-        id: "Intel".into(),
+        id: card_id.into(),
         driver: "HDA-Intel".into(),
-        shortname: "HDA Intel PCH".into(),
-        longname: format!("HDA Intel PCH at {:#x} irq {}", pci.bars[0].addr, vec),
+        shortname: shortname.into(),
+        longname: format!("{} at {:#x} irq {}", shortname, pci.bars[0].addr, vec),
         mixername: String::new(),
         components: String::new(),
         pcms: alloc::vec![pcm],

@@ -1,4 +1,5 @@
 //! Linux input subsystem (`evdev` -> `/dev/input/eventN`, char major 13, minor 64+N).
+#![deny(unsafe_code)]
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
@@ -54,11 +55,14 @@ pub struct InputId {
 
 pub const BUS_USB: u16 = 0x03;
 
-const RING_CAP: usize = 512;
+const RING_CAP: usize = 2048;
 
 struct DevRing {
     events: VecDeque<(u64, InputEvent)>,
     seq: u64,
+    /// Sequence number of the last completed `EV_SYN/SYN_REPORT` frame so readers
+    /// never observe partial frames missing `SYN_REPORT` under high-rate 1000 Hz mice.
+    ready_seq: u64,
 }
 
 pub struct InputDevice {
@@ -86,14 +90,20 @@ impl InputDevice {
             code,
             value,
         };
+        let is_sync = typ == EV_SYN && code == SYN_REPORT;
         {
             let mut r = self.ring.lock();
             r.seq += 1;
             let s = r.seq;
             if r.events.len() >= RING_CAP { r.events.pop_front(); }
             r.events.push_back((s, ev));
+            if is_sync {
+                r.ready_seq = s;
+            }
         }
-        self.wq.wake_all();
+        if is_sync {
+            self.wq.wake_all();
+        }
     }
 
     pub fn sync(&self) {
@@ -154,13 +164,14 @@ impl Inode for EvdevOpen {
             let r = self.dev.ring.lock();
             if self.grabbed_by_other() {
                 // events go to the grabbing client only
-                self.cursor.store(r.seq, Ordering::Release);
+                self.cursor.store(r.ready_seq, Ordering::Release);
                 return if nonblock { Some(Err(EAGAIN)) } else { None };
             }
+            let ready = r.ready_seq;
             let mut out = Vec::new();
             let mut last_seq = cur;
             for &(s, ev) in r.events.iter() {
-                if s > cur {
+                if s > cur && s <= ready {
                     out.push(ev);
                     last_seq = s;
                     if out.len() >= max_ev { break }
@@ -173,15 +184,22 @@ impl Inode for EvdevOpen {
             if nonblock { return Some(Err(EAGAIN)) }
             None
         })??;
-        let bytes = unsafe { core::slice::from_raw_parts(batch.as_ptr() as *const u8, batch.len() * ev_sz) };
-        buf.put(0, bytes)?;
+        let mut bytes = Vec::with_capacity(batch.len() * ev_sz);
+        for ev in &batch {
+            bytes.extend_from_slice(&ev.tv_sec.to_ne_bytes());
+            bytes.extend_from_slice(&ev.tv_usec.to_ne_bytes());
+            bytes.extend_from_slice(&ev.typ.to_ne_bytes());
+            bytes.extend_from_slice(&ev.code.to_ne_bytes());
+            bytes.extend_from_slice(&ev.value.to_ne_bytes());
+        }
+        buf.put(0, &bytes)?;
         Ok(bytes.len())
     }
     fn write_at(&self, _off: u64, src: &IoSrc, _f: Option<&File>) -> KResult<usize> { Ok(src.len()) }
     fn poll(&self, _f: &File) -> u32 {
         let cur = self.cursor.load(Ordering::Acquire);
         let r = self.dev.ring.lock();
-        if r.seq > cur && !self.grabbed_by_other() { POLLIN | POLLRDNORM } else { 0 }
+        if r.ready_seq > cur && !self.grabbed_by_other() { POLLIN | POLLRDNORM } else { 0 }
     }
     fn wait_queue(&self) -> Option<&WaitQueue> { Some(&self.dev.wq) }
     fn ioctl(&self, _f: &File, cmd: u32, arg: u64) -> KResult<i64> {
@@ -267,7 +285,7 @@ fn open_input(rdev: u64) -> KResult<Arc<dyn Inode>> {
     let idx = (min - 64) as usize;
     let devs = DEVS.lock();
     let dev = devs.get(idx).cloned().ok_or(ENXIO)?;
-    let seq = dev.ring.lock().seq;
+    let seq = dev.ring.lock().ready_seq;
     Ok(Arc::new(EvdevOpen {
         dev,
         cursor: AtomicU64::new(seq),
@@ -397,7 +415,7 @@ pub fn new_device(name: String, phys: String, id: InputId) -> InputDevice {
         ev_bits: 1u64 << EV_SYN,
         key_bits: [0; 12],
         rel_bits: 0,
-        ring: SpinLock::new(DevRing { events: VecDeque::new(), seq: 0 }),
+        ring: SpinLock::new(DevRing { events: VecDeque::new(), seq: 0, ready_seq: 0 }),
         grab: AtomicU64::new(0),
         wq: WaitQueue::new(),
     }

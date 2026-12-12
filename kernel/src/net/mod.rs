@@ -1,11 +1,14 @@
 //! Sockets: AF_UNIX stream, datagram and seqpacket (with SCM_RIGHTS and
 //! SCM_CREDENTIALS), AF_NETLINK (`netlink`), TCP/UDP/ICMP/DHCP/DNS (`inet`),
 //! and NIC drivers (`nic`, `igc`, `virtio_net`).
+#![deny(unsafe_code)]
+#[allow(unsafe_code)]
 pub mod igc;
 pub mod inet;
 pub mod netlink;
 mod netconsole;
 pub mod nic;
+#[allow(unsafe_code)]
 pub mod virtio_net;
 
 use netlink::{AF_NETLINK, NetlinkRoute, Uevent};
@@ -384,8 +387,10 @@ impl Inode for Socket {
     fn ioctl(&self, _f: &File, cmd: u32, arg: u64) -> KResult<i64> {
         match cmd {
             0x541B => { // FIONREAD
-                let i = self.inner.lock();
-                let n = if self.ty == SOCK_STREAM { i.rx_bytes } else { i.rx.front().map(|m| m.data.len()).unwrap_or(0) };
+                let n = {
+                    let i = self.inner.lock();
+                    if self.ty == SOCK_STREAM { i.rx_bytes } else { i.rx.front().map(|m| m.data.len()).unwrap_or(0) }
+                };
                 uaccess::write(arg, &(n as i32))?;
                 Ok(0)
             }
