@@ -1,6 +1,6 @@
 # Ferrite
 
-[![Build and package Ferrite](https://github.com/robang74/ferrite/actions/workflows/build-release.yml/badge.svg)](https://github.com/robang74/ferrite/actions/workflows/build-release.yml)
+[![Build and package Ferrite](https://github.com/robang74/ferrite/actions/workflows/build-base.yml/badge.svg)](https://github.com/robang74/ferrite/actions/workflows/build-base.yml)
 
 - This fork evolved in [Ferrite Basebox](https://github.com/robang74/ferrite-basebox) as building system, please follow the link.
 
