@@ -1,31 +1,30 @@
 # Ferrite
 
-Ferrite is a standalone `#![no_std]` x86_64 operating system kernel written in Rust (~60k lines of Rust across the kernel, UEFI loader, and vDSO) that implements the Linux x86_64 userspace ABI directly.
-
 [![Build and package Ferrite](https://github.com/robang74/ferrite/actions/workflows/build-base.yml/badge.svg)](https://github.com/robang74/ferrite/actions/workflows/build-base.yml)
+
+Ferrite is a standalone `#![no_std]` x86_64 operating system kernel written in Rust (~60k lines of Rust across the kernel, UEFI loader, and vDSO) that implements the Linux x86_64 userspace ABI directly.
 
 - This fork evolved in [Ferrite Basebox](https://github.com/robang74/ferrite-basebox) as building system, please follow the link.
 
+```text
+ [ UEFI ] --> [ Kernel ] --> [ initramfs ] --> [ rootfs ] --> [ home/data ]
+              |                          |
+              |     Ferrite basebox      |
 ```
+```console
        ___  ___  __   __  . ___  ___
       |__  |__  |__) |__) |  |  |__
 _____ |    |___ |  \ |  \ |  |  |___ _____
 
-From kernel start to now at 74 ms, on:
+From kernel start to now at 73 ms, on:
 1: Intel(R) Core(TM) i5-8365U CPU @ 1.60GHz
 2: Intel(R) Core(TM) i5-8365U CPU @ 1.60GHz
 
-Linux 7.3.6-ferrite #1 SMP PREEMPT_DYNAMIC 3187a5a
+Linux 7.3.6-ferrite #1 SMP PREEMPT_DYNAMIC 0b77457
 Run /init exec /linuxrc, 'halt -f' or 'qq' to exit
 
 BusyBox v1.36.1 (Ubuntu 1:1.36.1-6ubuntu3.1) built-in shell (ash)
 Enter 'help' for a list of built-in commands.
-
-root@rafbox:~# free
-              total   used   free  shared  buff/cache  available
-Mem:          65404   9340  56064       0           0      56060
--/+ buffers/cache:    9340  56064
-Swap:             0      0      0
 
 root@rafbox:~#
 ```
@@ -44,7 +43,9 @@ root@rafbox:~#
 >
 > + Roberto A. Foglietta ([@robang74](https://github.com/robang74))
 
----
+<br>
+
+## README.md (original)
 
 Ferrite is a standalone `#![no_std]` x86_64 operating system kernel written in Rust (~60k lines of Rust across the kernel, UEFI loader, and vDSO) that implements the Linux x86_64 userspace ABI directly.
 
