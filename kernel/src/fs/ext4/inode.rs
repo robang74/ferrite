@@ -41,6 +41,12 @@ pub(crate) struct Ext4Inode {
     /// True when `dentries` holds every live child of this directory (set on freshly
     /// created empty directories, cleared if `dentries` ever evicts on overflow).
     pub(super) dir_complete: AtomicBool,
+    /// Monotonic mutation generation incremented under `meta_lock` on every
+    /// directory mutation so lockless `lookup()` can never insert a stale negative dentry.
+    pub(super) dir_gen: AtomicU64,
+    /// True when `nlink` dropped to 0 while open file descriptors still referenced this
+    /// inode; extents and inode slot are reclaimed on final `Drop` (or clean shutdown).
+    pub(super) unlinked: AtomicBool,
     /// Serializes cold 256 KiB readahead per-inode so concurrent threads faulting
     /// on the same file don't issue overlapping duplicate NVMe reads.
     pub(super) ra_lock: SleepMutex<()>,
@@ -52,6 +58,17 @@ impl Drop for Ext4Inode {
     fn drop(&mut self) {
         for &pfn in self.pages.get_mut().values() {
             frame::put(pfn);
+        }
+        if self.unlinked.swap(false, Ordering::AcqRel) && !self.fs.read_only {
+            let _mg = self.fs.meta_lock.lock();
+            let _ = self.fs.with_tx(|| {
+                let mut m = self.meta_copy();
+                let is_dir = (m.mode & S_IFMT) == S_IFDIR;
+                if m.blocks > 0 {
+                    let _ = self.free_all_extents_locked(&mut m);
+                }
+                self.fs.free_inode(self.ino, is_dir)
+            });
         }
     }
 }
@@ -118,6 +135,45 @@ impl Ext4Inode {
             d.clear();
         }
         d.insert(name.to_vec(), val);
+    }
+
+    /// Insert lookup result only if no directory mutation occurred since `gen_before`,
+    /// preventing lockless `lookup()` from overwriting a concurrent `create()` with `None`.
+    #[inline]
+    fn dentry_set_if_gen(&self, name: &[u8], val: Option<u32>, gen_before: u64) {
+        let mut d = self.dentries.write();
+        if self.dir_gen.load(Ordering::Acquire) != gen_before {
+            return;
+        }
+        if let Some(slot) = d.get_mut(name) {
+            *slot = val;
+            return;
+        }
+        if d.len() >= DENTRY_CACHE_MAX {
+            self.dir_complete.store(false, Ordering::Release);
+            d.clear();
+        }
+        d.insert(name.to_vec(), val);
+    }
+
+    /// Reclaim this inode's extents and disk slot if it was deferred-unlinked (caller holds `meta_lock`).
+    pub(super) fn reclaim_if_unlinked_locked(&self) -> KResult<()> {
+        if !self.unlinked.swap(false, Ordering::AcqRel) || self.fs.read_only {
+            return Ok(());
+        }
+        let m_out = self.fs.with_tx(|| {
+            let mut m = self.meta_copy();
+            let is_dir = (m.mode & S_IFMT) == S_IFDIR;
+            if m.blocks > 0 {
+                self.free_all_extents_locked(&mut m)?;
+            }
+            m.size = 0;
+            self.fs.free_inode(self.ino, is_dir)?;
+            Ok(m)
+        })?;
+        *self.inner.lock() = m_out;
+        self.clear_all_pages();
+        Ok(())
     }
 
     #[inline]
@@ -398,6 +454,190 @@ impl Ext4Inode {
         Ok(())
     }
 
+    /// Recursively trim extents starting at or beyond `keep_blks` from an external
+    /// extent-tree block (`blk` at `depth`). Returns `Ok(true)` if the block still
+    /// contains entries, or `Ok(false)` if it became empty and was freed.
+    fn trim_extent_block_locked(
+        &self,
+        blk: u64,
+        depth: u16,
+        keep_blks: u32,
+        freed_blks: &mut u64,
+    ) -> KResult<bool> {
+        let max_entries = (self.fs.block_size - 12) / 12;
+        if depth == 0 {
+            let raw_leaf = self.fs.read_block(blk)?;
+            let mut exts = parse_leaf_extents(&raw_leaf)?;
+            let mut kept = Vec::with_capacity(exts.len());
+            let mut changed = false;
+            for mut e in exts.drain(..) {
+                if e.ee_block >= keep_blks {
+                    self.fs.free_blocks(e.ee_start, e.len())?;
+                    *freed_blks += e.len() as u64;
+                    changed = true;
+                } else if e.ee_block + e.len() > keep_blks {
+                    let new_l = keep_blks - e.ee_block;
+                    let drop_l = e.len() - new_l;
+                    self.fs.free_blocks(e.ee_start + new_l as u64, drop_l)?;
+                    *freed_blks += drop_l as u64;
+                    e.ee_len_raw = if e.unwritten() { (new_l + 32768) as u16 } else { new_l as u16 };
+                    kept.push(e);
+                    changed = true;
+                } else {
+                    kept.push(e);
+                }
+            }
+            if kept.is_empty() {
+                self.fs.free_blocks(blk, 1)?;
+                *freed_blks += 1;
+                return Ok(false);
+            }
+            if changed {
+                let mut leaf_buf = vec![0u8; self.fs.block_size];
+                write_leaf_extents(&mut leaf_buf, &kept, max_entries as u16);
+                self.fs.write_block(blk, &leaf_buf)?;
+            }
+            return Ok(true);
+        }
+
+        let raw_idx = self.fs.read_block(blk)?;
+        let mut idxs = parse_index_entries(&raw_idx)?;
+        let mut kept = Vec::with_capacity(idxs.len());
+        let mut changed = false;
+        for idx in idxs.drain(..) {
+            if idx.ei_block >= keep_blks {
+                let child_raw = self.fs.read_block(idx.ei_leaf)?;
+                self.free_extent_subtree_counted(&child_raw, freed_blks)?;
+                self.fs.free_blocks(idx.ei_leaf, 1)?;
+                *freed_blks += 1;
+                changed = true;
+            } else {
+                // Only children that could contain blocks >= keep_blks need trimming;
+                // conservatively check the last kept child or any child whose successor >= keep_blks.
+                kept.push(idx);
+            }
+        }
+        if let Some(last) = kept.pop() {
+            if self.trim_extent_block_locked(last.ei_leaf, depth - 1, keep_blks, freed_blks)? {
+                kept.push(last);
+            } else {
+                changed = true;
+            }
+        }
+        if kept.is_empty() {
+            self.fs.free_blocks(blk, 1)?;
+            *freed_blks += 1;
+            return Ok(false);
+        }
+        if changed {
+            let mut idx_buf = vec![0u8; self.fs.block_size];
+            write_index_entries(&mut idx_buf, &kept, max_entries as u16, depth);
+            self.fs.write_block(blk, &idx_buf)?;
+        }
+        Ok(true)
+    }
+
+    fn free_extent_subtree_counted(&self, node_buf: &[u8], freed_blks: &mut u64) -> KResult<()> {
+        if node_buf.len() < 12 || u16_le(node_buf, 0) != EXT4_EH_MAGIC { return Err(EIO); }
+        let entries = u16_le(node_buf, 2) as usize;
+        let depth = u16_le(node_buf, 6);
+        if 12 + entries * 12 > node_buf.len() { return Err(EIO); }
+        if depth == 0 {
+            for i in 0..entries {
+                let o = 12 + i * 12;
+                let raw_len = u16_le(node_buf, o + 4);
+                let len = if raw_len > 32768 { (raw_len - 32768) as u32 } else { raw_len as u32 };
+                let start_hi = u16_le(node_buf, o + 6) as u64;
+                let start_lo = u32_le(node_buf, o + 8) as u64;
+                let phys = (start_hi << 32) | start_lo;
+                if len > 0 {
+                    self.fs.free_blocks(phys, len)?;
+                    *freed_blks += len as u64;
+                }
+            }
+        } else {
+            for i in 0..entries {
+                let o = 12 + i * 12;
+                let leaf_lo = u32_le(node_buf, o + 4) as u64;
+                let leaf_hi = u16_le(node_buf, o + 8) as u64;
+                let child_blk = (leaf_hi << 32) | leaf_lo;
+                if child_blk != 0 {
+                    let child = self.fs.read_block(child_blk)?;
+                    self.free_extent_subtree_counted(&child, freed_blks)?;
+                    self.fs.free_blocks(child_blk, 1)?;
+                    *freed_blks += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Trim all extents >= `keep_blks` from `meta` at any extent tree depth (`0..=5`).
+    fn trim_extents_locked(&self, meta: &mut InodeMeta, keep_blks: u32) -> KResult<()> {
+        if (meta.flags & EXT4_EXTENTS_FL) == 0 || u16_le(&meta.i_block, 0) != EXT4_EH_MAGIC {
+            return Ok(());
+        }
+        let depth = u16_le(&meta.i_block, 6);
+        let mut freed_blks = 0u64;
+        if depth == 0 {
+            let mut exts = parse_leaf_extents(&meta.i_block)?;
+            let mut kept = Vec::with_capacity(exts.len());
+            for mut e in exts.drain(..) {
+                if e.ee_block >= keep_blks {
+                    self.fs.free_blocks(e.ee_start, e.len())?;
+                    freed_blks += e.len() as u64;
+                } else if e.ee_block + e.len() > keep_blks {
+                    let new_l = keep_blks - e.ee_block;
+                    let drop_l = e.len() - new_l;
+                    self.fs.free_blocks(e.ee_start + new_l as u64, drop_l)?;
+                    freed_blks += drop_l as u64;
+                    e.ee_len_raw = if e.unwritten() { (new_l + 32768) as u16 } else { new_l as u16 };
+                    kept.push(e);
+                } else {
+                    kept.push(e);
+                }
+            }
+            if freed_blks > 0 {
+                write_leaf_extents(&mut meta.i_block, &kept, 4);
+                meta.blocks = meta.blocks.saturating_sub(freed_blks * self.fs.sectors_per_block());
+            }
+            return Ok(());
+        }
+
+        let mut idxs = parse_index_entries(&meta.i_block)?;
+        let mut kept = Vec::with_capacity(idxs.len());
+        let mut root_changed = false;
+        for idx in idxs.drain(..) {
+            if idx.ei_block >= keep_blks {
+                let child_raw = self.fs.read_block(idx.ei_leaf)?;
+                self.free_extent_subtree_counted(&child_raw, &mut freed_blks)?;
+                self.fs.free_blocks(idx.ei_leaf, 1)?;
+                freed_blks += 1;
+                root_changed = true;
+            } else {
+                kept.push(idx);
+            }
+        }
+        if let Some(last) = kept.pop() {
+            if self.trim_extent_block_locked(last.ei_leaf, depth - 1, keep_blks, &mut freed_blks)? {
+                kept.push(last);
+            } else {
+                root_changed = true;
+            }
+        }
+        if root_changed {
+            if kept.is_empty() {
+                init_empty_extent_root(&mut meta.i_block);
+            } else {
+                write_index_entries(&mut meta.i_block, &kept, 4, depth);
+            }
+        }
+        if freed_blks > 0 {
+            meta.blocks = meta.blocks.saturating_sub(freed_blks * self.fs.sectors_per_block());
+        }
+        Ok(())
+    }
+
     fn clear_all_pages(&self) {
         let mut pages = self.pages.write();
         for &pfn in pages.values() {
@@ -487,7 +727,10 @@ impl Ext4Inode {
                             }
                             let mut c = self.fs.cache.write();
                             for (i, b) in bufs.into_iter().enumerate() {
-                                self.fs.cache_insert_locked(&mut c, pblk + i as u64, b);
+                                let bno = pblk + i as u64;
+                                if !c.map.contains_key(&bno) {
+                                    self.fs.cache_insert_locked(&mut c, bno, b);
+                                }
                             }
                         }
                         done += bytes;
@@ -923,7 +1166,10 @@ impl Inode for Ext4Inode {
                         {
                             let mut c = self.fs.cache.write();
                             for (i, b) in bufs.into_iter().enumerate() {
-                                self.fs.cache_insert_locked(&mut c, pblk + i as u64, b);
+                                let bno = pblk + i as u64;
+                                if !c.map.contains_key(&bno) {
+                                    self.fs.cache_insert_locked(&mut c, bno, b);
+                                }
                             }
                         }
                         buf.put(done, &miss_buf[..bytes])?;
@@ -1215,35 +1461,9 @@ impl Inode for Ext4Inode {
                         self.fs.write_data_block(pblk, &b)?;
                     }
                 }
-                // Trim completely unused tail extents in depth-0 trees
+                // Trim completely unused tail extents across all extent tree depths (0..=5)
                 let keep_blks = len.div_ceil(bs) as u32;
-                if (meta.flags & EXT4_EXTENTS_FL) != 0
-                    && u16_le(&meta.i_block, 0) == EXT4_EH_MAGIC
-                    && u16_le(&meta.i_block, 6) == 0
-                {
-                    let mut exts = parse_leaf_extents(&meta.i_block)?;
-                    let mut kept = Vec::with_capacity(exts.len());
-                    let mut freed_blks = 0u64;
-                    for mut e in exts.drain(..) {
-                        if e.ee_block >= keep_blks {
-                            self.fs.free_blocks(e.ee_start, e.len())?;
-                            freed_blks += e.len() as u64;
-                        } else if e.ee_block + e.len() > keep_blks {
-                            let new_l = keep_blks - e.ee_block;
-                            let drop_l = e.len() - new_l;
-                            self.fs.free_blocks(e.ee_start + new_l as u64, drop_l)?;
-                            freed_blks += drop_l as u64;
-                            e.ee_len_raw = if e.unwritten() { (new_l + 32768) as u16 } else { new_l as u16 };
-                            kept.push(e);
-                        } else {
-                            kept.push(e);
-                        }
-                    }
-                    if freed_blks > 0 {
-                        write_leaf_extents(&mut meta.i_block, &kept, 4);
-                        meta.blocks = meta.blocks.saturating_sub(freed_blks * self.fs.sectors_per_block());
-                    }
-                }
+                self.trim_extents_locked(&mut meta, keep_blks)?;
                 trimmed = true;
             }
 
@@ -1527,8 +1747,9 @@ impl Inode for Ext4Inode {
                 None => Err(ENOENT),
             };
         }
+        let gen_before = self.dir_gen.load(Ordering::Acquire);
         let found = self.find_dir_entry(name)?.map(|(ino, _, _, _)| ino);
-        self.dentry_set(name, found);
+        self.dentry_set_if_gen(name, found, gen_before);
         match found {
             Some(ino) => Ok(self.fs.load_inode(ino)? as Arc<dyn Inode>),
             None => Err(ENOENT),
@@ -1651,6 +1872,7 @@ impl Inode for Ext4Inode {
             Ok((child_ino, child_meta, parent_meta))
         })?;
         *self.inner.lock() = parent_meta;
+        self.dir_gen.fetch_add(1, Ordering::AcqRel);
         self.dentry_set(name, Some(child_ino));
         let g = self.fs.next_dirty_gen();
         self.dirty_gen.store(g, Ordering::Release);
@@ -1662,6 +1884,8 @@ impl Inode for Ext4Inode {
             pages: RawRwLock::new(BTreeMap::new()),
             dentries: RawRwLock::new(BTreeMap::new()),
             dir_complete: AtomicBool::new(is_dir),
+            dir_gen: AtomicU64::new(0),
+            unlinked: AtomicBool::new(false),
             ra_lock: SleepMutex::new(()),
             dirty_gen: AtomicU64::new(g),
         });
@@ -1755,6 +1979,7 @@ impl Inode for Ext4Inode {
             Ok((child_ino, child_meta, parent_meta))
         })?;
         *self.inner.lock() = parent_meta;
+        self.dir_gen.fetch_add(1, Ordering::AcqRel);
         self.dentry_set(name, Some(child_ino));
         let g = self.fs.next_dirty_gen();
         self.dirty_gen.store(g, Ordering::Release);
@@ -1766,6 +1991,8 @@ impl Inode for Ext4Inode {
             pages: RawRwLock::new(BTreeMap::new()),
             dentries: RawRwLock::new(BTreeMap::new()),
             dir_complete: AtomicBool::new(false),
+            dir_gen: AtomicU64::new(0),
+            unlinked: AtomicBool::new(false),
             ra_lock: SleepMutex::new(()),
             dirty_gen: AtomicU64::new(g),
         });
@@ -1780,7 +2007,7 @@ impl Inode for Ext4Inode {
         if name == b"." || name == b".." { return Err(EINVAL); }
 
         let _mg = self.fs.meta_lock.lock();
-        let (parent_meta, child, child_meta, unlinked) = self.fs.with_tx(|| {
+        let (parent_meta, child, child_meta, unlinked, freed_now) = self.fs.with_tx(|| {
             let Some((child_ino, pblk, entry_off, prev_off)) = self.find_dir_entry(name)? else {
                 return Err(ENOENT);
             };
@@ -1808,34 +2035,52 @@ impl Inode for Ext4Inode {
                 self.fs.write_inode_disk(self.ino, &parent_meta)?;
             }
 
-            // Update child link count and reclaim extents + inode if nlink drops to 0
+            // Update child link count; reclaim immediately only if no open fd/mmap
+            // still references `child`, otherwise defer until final `Drop` (POSIX open-unlinked).
             let mut child_meta = child.meta_copy();
             child_meta.nlink = if dir { 0 } else { child_meta.nlink.saturating_sub(1) };
             let unlinked = child_meta.nlink == 0;
+            let mut freed_now = false;
             if unlinked {
-                if child_meta.blocks > 0 {
-                    child.free_all_extents_locked(&mut child_meta)?;
+                self.fs.unlink_gen.fetch_add(1, Ordering::AcqRel);
+                self.fs.inodes.write().remove(&child.ino);
+                if Arc::strong_count(&child) == 1 {
+                    if child_meta.blocks > 0 {
+                        child.free_all_extents_locked(&mut child_meta)?;
+                    }
+                    child_meta.size = 0;
+                    self.fs.free_inode(child_ino, dir)?;
+                    freed_now = true;
+                } else {
+                    child_meta.ctime = now;
+                    self.fs.write_inode_disk(child_ino, &child_meta)?;
+                    child.unlinked.store(true, Ordering::Release);
+                    self.fs.register_orphan(&child);
                 }
-                child_meta.size = 0;
-                self.fs.free_inode(child_ino, dir)?;
             } else {
                 child_meta.ctime = now;
                 self.fs.write_inode_disk(child_ino, &child_meta)?;
             }
-            Ok((parent_meta, child, child_meta, unlinked))
+            Ok((parent_meta, child, child_meta, unlinked, freed_now))
         })?;
         *self.inner.lock() = parent_meta;
         *child.inner.lock() = child_meta;
+        self.dir_gen.fetch_add(1, Ordering::AcqRel);
         self.dentry_remove_or_neg(name);
         let g = self.fs.next_dirty_gen();
         self.dirty_gen.store(g, Ordering::Release);
         child.dirty_gen.store(g, Ordering::Release);
         if unlinked {
-            self.fs.inodes.write().remove(&child.ino);
-            child.clear_all_pages();
+            if freed_now {
+                child.clear_all_pages();
+            }
             child.dir_complete.store(false, Ordering::Release);
             child.dentries.write().clear();
         }
+        // Release `meta_lock` BEFORE `child` is dropped so if the last external fd
+        // closed concurrently, `Drop for Ext4Inode` cannot deadlock on `meta_lock`.
+        drop(_mg);
+        drop(child);
         Ok(())
     }
 
@@ -1880,6 +2125,7 @@ impl Inode for Ext4Inode {
         })?;
         *self.inner.lock() = parent_meta;
         *tgt.inner.lock() = tgt_meta;
+        self.dir_gen.fetch_add(1, Ordering::AcqRel);
         self.dentry_set(name, Some(tgt.ino));
         let g = self.fs.next_dirty_gen();
         self.dirty_gen.store(g, Ordering::Release);
@@ -1939,7 +2185,7 @@ impl Inode for Ext4Inode {
                 Some(v) => v,
                 None => nd.find_dir_entry(new)?,
             };
-            let mut dst_info: Option<(Arc<Ext4Inode>, InodeMeta, bool, bool)> = None;
+            let mut dst_info: Option<(Arc<Ext4Inode>, InodeMeta, bool, bool, bool)> = None;
             if let Some((dst_ino, _, _, _)) = existing {
                 if dst_ino == src_ino {
                     return Ok(None); // POSIX: renaming two links to same inode is a no-op
@@ -1950,7 +2196,7 @@ impl Inode for Ext4Inode {
                 if src_is_dir && !dst_is_dir { return Err(ENOTDIR); }
                 if !src_is_dir && dst_is_dir { return Err(EISDIR); }
                 if dst_is_dir && !dst.scan_dir()?.is_empty() { return Err(ENOTEMPTY); }
-                dst_info = Some((dst, dst_meta, dst_is_dir, false));
+                dst_info = Some((dst, dst_meta, dst_is_dir, false, false));
             }
 
             let now = now_sec();
@@ -2051,15 +2297,25 @@ impl Inode for Ext4Inode {
             }
 
             // 5. Decrement / reclaim replaced destination inode if any
-            if let Some((ref dst, ref mut dst_meta, dst_is_dir, ref mut unlinked)) = dst_info {
+            if let Some((ref dst, ref mut dst_meta, dst_is_dir, ref mut unlinked, ref mut freed_now)) = dst_info {
                 dst_meta.nlink = if dst_is_dir { 0 } else { dst_meta.nlink.saturating_sub(1) };
                 *unlinked = dst_meta.nlink == 0;
                 if *unlinked {
-                    if dst_meta.blocks > 0 {
-                        dst.free_all_extents_locked(dst_meta)?;
+                    self.fs.unlink_gen.fetch_add(1, Ordering::AcqRel);
+                    self.fs.inodes.write().remove(&dst.ino);
+                    if Arc::strong_count(dst) == 1 {
+                        if dst_meta.blocks > 0 {
+                            dst.free_all_extents_locked(dst_meta)?;
+                        }
+                        dst_meta.size = 0;
+                        self.fs.free_inode(dst.ino, dst_is_dir)?;
+                        *freed_now = true;
+                    } else {
+                        dst_meta.ctime = now;
+                        self.fs.write_inode_disk(dst.ino, dst_meta)?;
+                        dst.unlinked.store(true, Ordering::Release);
+                        self.fs.register_orphan(dst);
                     }
-                    dst_meta.size = 0;
-                    self.fs.free_inode(dst.ino, dst_is_dir)?;
                 } else {
                     dst_meta.ctime = now;
                     self.fs.write_inode_disk(dst.ino, dst_meta)?;
@@ -2069,6 +2325,7 @@ impl Inode for Ext4Inode {
             Ok(Some((old_parent_meta, new_parent_meta, src, src_meta, dst_info)))
         })?;
 
+        let mut deferred_drop: Option<Arc<Ext4Inode>> = None;
         if let Some((old_parent_meta, new_parent_meta, src, src_meta, dst_info)) = res {
             let src_ino = src.ino;
             let src_is_dir = (src_meta.mode & S_IFMT) == S_IFDIR;
@@ -2077,26 +2334,34 @@ impl Inode for Ext4Inode {
                 *nd.inner.lock() = npm;
             }
             *src.inner.lock() = src_meta;
+            self.dir_gen.fetch_add(1, Ordering::AcqRel);
+            nd.dir_gen.fetch_add(1, Ordering::AcqRel);
             self.dentry_remove_or_neg(old);
             nd.dentry_set(new, Some(src_ino));
             if src_is_dir && !same_dir {
+                src.dir_gen.fetch_add(1, Ordering::AcqRel);
                 src.dentry_remove(b"..");
             }
             let g = self.fs.next_dirty_gen();
             self.dirty_gen.store(g, Ordering::Release);
             nd.dirty_gen.store(g, Ordering::Release);
             src.dirty_gen.store(g, Ordering::Release);
-            if let Some((dst, dst_meta, _, unlinked)) = dst_info {
+            if let Some((dst, dst_meta, _, unlinked, freed_now)) = dst_info {
                 *dst.inner.lock() = dst_meta;
                 dst.dirty_gen.store(g, Ordering::Release);
                 if unlinked {
-                    self.fs.inodes.write().remove(&dst.ino);
-                    dst.clear_all_pages();
+                    if freed_now {
+                        dst.clear_all_pages();
+                    }
                     dst.dir_complete.store(false, Ordering::Release);
                     dst.dentries.write().clear();
                 }
+                deferred_drop = Some(dst);
             }
         }
+        // Release `meta_lock` BEFORE dropping `dst` so `Drop for Ext4Inode` cannot deadlock.
+        drop(_mg);
+        drop(deferred_drop);
         Ok(())
     }
 

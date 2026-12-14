@@ -111,6 +111,9 @@ pub fn sync_all(clear_recover: bool) -> bool {
     for fs in live {
         if fs.read_only { continue; }
         let _mg = fs.meta_lock.lock();
+        if clear_recover {
+            fs.reclaim_orphans_locked();
+        }
         let target = fs.dirty_gen.load(Ordering::Acquire);
         let (committed, flushed_data_fua) = fs.flush_pending_locked(clear_recover).unwrap_or((false, false));
         if clear_recover {
@@ -164,6 +167,9 @@ struct Ext4Fs {
     next_alloc_inode_bit: AtomicU32,
     dirty_gen: AtomicU64,
     synced_gen: AtomicU64,
+    /// Incremented whenever any inode reaches `nlink == 0` so a racing lockless
+    /// `load_inode()` retries instead of resurrecting a concurrently unlinked inode.
+    unlink_gen: AtomicU64,
     recover_set: AtomicBool,
     meta_lock: SleepMutex<()>,
     journal: SleepMutex<Option<jbd2::Journal>>,
@@ -172,6 +178,8 @@ struct Ext4Fs {
     cache_max_blocks: usize,
     dirty_data_max_blocks: usize,
     inodes: RawRwLock<BTreeMap<u32, Arc<Ext4Inode>>>,
+    /// Open-but-unlinked inodes deferred until last close (or clean shutdown).
+    orphans: RawSpinLock<BTreeMap<u32, Weak<Ext4Inode>>>,
 }
 
 impl Ext4Fs {
@@ -326,6 +334,31 @@ impl Ext4Fs {
     /// Read-only zero-copy borrow of block `blk`: invokes `f(&[u8])` directly on
     /// `tx.op_dirty`, `tx.pending_dirty`, `tx.dirty_data`, `tx.dirty_runs`, or `cache`
     /// without allocating a temporary `BlockBuf` or copying 4 KiB.
+    fn register_orphan(&self, node: &Arc<Ext4Inode>) {
+        let mut orph = self.orphans.lock();
+        if orph.len() >= 64 {
+            orph.retain(|_, w| w.strong_count() > 0);
+        }
+        orph.insert(node.ino, Arc::downgrade(node));
+    }
+
+    /// Reclaim any still-open unlinked inodes during clean unmount/reboot/shutdown
+    /// (caller holds `meta_lock`). Clears `node.unlinked` first so `Drop` will not double-free.
+    fn reclaim_orphans_locked(&self) {
+        let live: Vec<Arc<Ext4Inode>> = {
+            let mut orph = self.orphans.lock();
+            core::mem::take(&mut *orph)
+                .into_values()
+                .filter_map(|w| w.upgrade())
+                .collect()
+        };
+        for node in live {
+            if node.reclaim_if_unlinked_locked().is_err() {
+                // Best-effort during shutdown
+            }
+        }
+    }
+
     fn with_block_read<R>(&self, blk: u64, f: impl FnOnce(&[u8]) -> R) -> KResult<R> {
         {
             let tx = self.tx.lock();
@@ -343,6 +376,11 @@ impl Ext4Fs {
             if let Some((rs, delta)) = runs_get(&tx.dirty_runs, blk) {
                 return Ok(f(rs.page_slice(delta)));
             }
+            if !tx.committed_meta.is_empty() {
+                if let Some(b) = tx.committed_meta.get(&blk) {
+                    return Ok(f(b));
+                }
+            }
         }
         {
             let c = self.cache.read();
@@ -358,7 +396,8 @@ impl Ext4Fs {
     }
 
     fn read_block(&self, blk: u64) -> KResult<BlockBuf> {
-        // Always serve uncommitted JBD2 metadata and buffered dirty data before cache or disk.
+        // Always serve uncommitted JBD2 metadata, uncheckpointed committed metadata,
+        // and buffered dirty data before cache or disk.
         {
             let tx = self.tx.lock();
             if tx.op_active {
@@ -375,6 +414,11 @@ impl Ext4Fs {
             if let Some((rs, delta)) = runs_get(&tx.dirty_runs, blk) {
                 return Ok(rs.clone_block(delta));
             }
+            if !tx.committed_meta.is_empty() {
+                if let Some(b) = tx.committed_meta.get(&blk) {
+                    return Ok(b.clone());
+                }
+            }
         }
         {
             let c = self.cache.read();
@@ -385,13 +429,6 @@ impl Ext4Fs {
                 return Ok(rs.clone_block(delta));
             }
         }
-        // Check deferred uncheckpointed JBD2 metadata only on cache miss (zero cost on hit).
-        // Clone & drop `tx` before `cache_insert` so `tx` and `cache` are never nested.
-        let committed = self.tx.lock().committed_meta.get(&blk).cloned();
-        if let Some(b) = committed {
-            self.cache_insert(blk, b.clone());
-            return Ok(b);
-        }
         let _ps = crate::prof::span(crate::prof::P::Ext4ReadMiss);
         let mut buf = BlockBuf::new_uninit(self.block_size)?;
         let dev_bs = self.dev.block_size() as u64;
@@ -400,7 +437,35 @@ impl Ext4Fs {
         } else {
             self.read_bytes_raw(blk * self.block_size as u64, buf.as_mut_slice_unique())?;
         }
-        self.cache_insert(blk, buf.clone());
+        // Re-check tx state before populating cache so an unlocked disk read can never
+        // overwrite metadata or data modified concurrently while DMA was in flight.
+        {
+            let tx = self.tx.lock();
+            if tx.op_active {
+                if let Some(b) = tx.op_dirty.get(&blk) {
+                    return BlockBuf::from_slice(b);
+                }
+            }
+            if let Some(b) = tx.pending_dirty.get(&blk) {
+                return BlockBuf::from_slice(b);
+            }
+            if let Some(b) = tx.dirty_data.get(&blk) {
+                return Ok(b.clone());
+            }
+            if let Some((rs, delta)) = runs_get(&tx.dirty_runs, blk) {
+                return Ok(rs.clone_block(delta));
+            }
+            if !tx.committed_meta.is_empty() {
+                if let Some(b) = tx.committed_meta.get(&blk) {
+                    return Ok(b.clone());
+                }
+            }
+        }
+        let mut c = self.cache.write();
+        if let Some(existing) = c.map.get(&blk) {
+            return Ok(existing.clone());
+        }
+        self.cache_insert_locked(&mut c, blk, buf.clone());
         Ok(buf)
     }
 
@@ -744,7 +809,7 @@ impl Ext4Fs {
                 // emit a coalesced JBD2 REVOKE block instead of forcing a full checkpoint!
                 let mut revokes: Vec<u64> = Vec::new();
                 for &b in &freed {
-                    if j.is_journaled(b) || dirty.contains_key(&b) {
+                    if !dirty.contains_key(&b) && j.is_journaled(b) {
                         revokes.push(b);
                     }
                 }
@@ -827,6 +892,9 @@ impl Ext4Fs {
                     tx.op_active = false;
                     let op_dirty = core::mem::take(&mut tx.op_dirty);
                     let op_freed = core::mem::take(&mut tx.op_freed);
+                    for &b in op_dirty.keys() {
+                        tx.pending_freed.remove(&b);
+                    }
                     if !op_dirty.is_empty() {
                         if tx.pending_dirty.is_empty() {
                             tx.pending_since_ns = now;
@@ -834,6 +902,7 @@ impl Ext4Fs {
                         tx.pending_dirty.extend(op_dirty);
                     }
                     for b in op_freed {
+                        tx.pending_dirty.remove(&b);
                         tx.pending_freed.insert(b);
                     }
                     !tx.pending_dirty.is_empty()
@@ -1341,6 +1410,7 @@ impl Ext4Fs {
             }
         }
         self.inodes.write().remove(&ino);
+        self.orphans.lock().remove(&ino);
         Ok(())
     }
 
@@ -1393,14 +1463,14 @@ impl Ext4Fs {
             if let Some(b) = tx.pending_dirty.get(&blk) {
                 return BlockBuf::from_slice(b);
             }
+            if !tx.committed_meta.is_empty() {
+                if let Some(b) = tx.committed_meta.get(&blk) {
+                    return Ok(b.clone());
+                }
+            }
         }
         if let Some(b) = self.cache.read().map.get(&blk) {
             return Ok(b.clone());
-        }
-        let committed = self.tx.lock().committed_meta.get(&blk).cloned();
-        if let Some(b) = committed {
-            self.cache_insert(blk, b.clone());
-            return Ok(b);
         }
         let dev_bs = self.dev.block_size() as u64;
         let ra = (itable_end.saturating_sub(blk)).min(8) as usize;
@@ -1416,21 +1486,45 @@ impl Ext4Fs {
             }
             if allocated > 0 {
                 if self.dev.read_pages_dma((blk * 4096) / dev_bs, &pfns[..allocated]).is_ok() {
-                    let mut target: Option<BlockBuf> = None;
-                    let mut c = self.cache.write();
-                    for i in 0..allocated {
-                        let b = BlockBuf::from_pfn(pfns[i], 4096);
-                        let bno = blk + i as u64;
-                        if i == 0 {
-                            target = Some(b.clone());
+                    // Never pollute `cache` with stale on-disk inode-table blocks that have
+                    // newer versions in `op_dirty`, `pending_dirty`, or `committed_meta`!
+                    let mut skip_tx = [false; 8];
+                    {
+                        let tx = self.tx.lock();
+                        for i in 0..allocated {
+                            let bno = blk + i as u64;
+                            skip_tx[i] = (tx.op_active && tx.op_dirty.contains_key(&bno))
+                                || tx.pending_dirty.contains_key(&bno)
+                                || (!tx.committed_meta.is_empty() && tx.committed_meta.contains_key(&bno));
                         }
-                        if !c.map.contains_key(&bno) {
-                            self.cache_insert_locked(&mut c, bno, b);
+                    }
+                    let mut target: Option<BlockBuf> = None;
+                    {
+                        let mut c = self.cache.write();
+                        for i in 0..allocated {
+                            let b = BlockBuf::from_pfn(pfns[i], 4096);
+                            let bno = blk + i as u64;
+                            if skip_tx[i] {
+                                // Drop stale DMA frame without touching cache
+                                continue;
+                            }
+                            if let Some(existing) = c.map.get(&bno) {
+                                if i == 0 {
+                                    target = Some(existing.clone());
+                                }
+                            } else {
+                                if i == 0 {
+                                    target = Some(b.clone());
+                                }
+                                self.cache_insert_locked(&mut c, bno, b);
+                            }
                         }
                     }
                     if let Some(t) = target {
                         return Ok(t);
                     }
+                    // blk itself became dirty/committed while DMA was in flight -> read fresh copy
+                    return self.read_block(blk);
                 } else {
                     for &p in &pfns[..allocated] {
                         frame::put(p);
@@ -1443,63 +1537,80 @@ impl Ext4Fs {
 
     fn load_inode(self: &Arc<Self>, ino: u32) -> KResult<Arc<Ext4Inode>> {
         if ino == 0 || ino > self.inodes_count { return Err(ENOENT); }
-        if let Some(cached) = self.inodes.read().get(&ino) {
-            return Ok(cached.clone());
-        }
-        let group = (ino - 1) / self.inodes_per_group;
-        let idx = ((ino - 1) % self.inodes_per_group) as u64;
-        let gd = self.read_gdt(group)?;
-        let byte_off = gd.inode_table * self.block_size as u64 + idx * self.inode_size as u64;
-        let blk = byte_off / self.block_size as u64;
-        let off = (byte_off % self.block_size as u64) as usize;
-        let itable_blks = ((self.inodes_per_group as u64) * (self.inode_size as u64)).div_ceil(self.block_size as u64);
-        let raw = self.read_itable_block(blk, gd.inode_table + itable_blks)?;
-        if off + 128 > raw.len() { return Err(EIO); }
-        let d = &raw[off..off + 128];
+        loop {
+            if let Some(cached) = self.inodes.read().get(&ino) {
+                return Ok(cached.clone());
+            }
+            if self.orphans.lock().contains_key(&ino) {
+                return Err(ENOENT);
+            }
+            let ug_before = self.unlink_gen.load(Ordering::Acquire);
+            let group = (ino - 1) / self.inodes_per_group;
+            let idx = ((ino - 1) % self.inodes_per_group) as u64;
+            let gd = self.read_gdt(group)?;
+            let byte_off = gd.inode_table * self.block_size as u64 + idx * self.inode_size as u64;
+            let blk = byte_off / self.block_size as u64;
+            let off = (byte_off % self.block_size as u64) as usize;
+            let itable_blks = ((self.inodes_per_group as u64) * (self.inode_size as u64)).div_ceil(self.block_size as u64);
+            let raw = self.read_itable_block(blk, gd.inode_table + itable_blks)?;
+            if off + 128 > raw.len() { return Err(EIO); }
+            let d = &raw[off..off + 128];
 
-        let mode = u16_le(d, 0) as u32;
-        let uid = (u16_le(d, 2) as u32) | ((u16_le(d, 120) as u32) << 16);
-        let size_lo = u32_le(d, 4) as u64;
-        let atime = u32_le(d, 8) as i64;
-        let ctime = u32_le(d, 12) as i64;
-        let mtime = u32_le(d, 16) as i64;
-        let gid = (u16_le(d, 24) as u32) | ((u16_le(d, 122) as u32) << 16);
-        let nlink = u16_le(d, 26) as u32;
-        let blocks = u32_le(d, 28) as u64;
-        let flags = u32_le(d, 32);
-        let size_hi = if (mode & S_IFMT) == S_IFREG { u32_le(d, 108) as u64 } else { 0 };
-        let size = size_lo | (size_hi << 32);
-        let mut i_block = [0u8; 60];
-        i_block.copy_from_slice(&d[40..100]);
+            let mode = u16_le(d, 0) as u32;
+            let uid = (u16_le(d, 2) as u32) | ((u16_le(d, 120) as u32) << 16);
+            let size_lo = u32_le(d, 4) as u64;
+            let atime = u32_le(d, 8) as i64;
+            let ctime = u32_le(d, 12) as i64;
+            let mtime = u32_le(d, 16) as i64;
+            let gid = (u16_le(d, 24) as u32) | ((u16_le(d, 122) as u32) << 16);
+            let nlink = u16_le(d, 26) as u32;
+            let blocks = u32_le(d, 28) as u64;
+            let flags = u32_le(d, 32);
+            if mode == 0 || nlink == 0 {
+                return Err(ENOENT);
+            }
+            let size_hi = if (mode & S_IFMT) == S_IFREG { u32_le(d, 108) as u64 } else { 0 };
+            let size = size_lo | (size_hi << 32);
+            let mut i_block = [0u8; 60];
+            i_block.copy_from_slice(&d[40..100]);
 
-        let node = Arc::new(Ext4Inode {
-            fs: self.clone(),
-            ino,
-            inner: RawSpinLock::new(InodeMeta {
-                mode,
-                uid,
-                gid,
-                nlink,
-                size,
-                blocks,
-                flags,
-                atime,
-                mtime,
-                ctime,
-                i_block,
-            }),
-            pages: RawRwLock::new(BTreeMap::new()),
-            dentries: RawRwLock::new(BTreeMap::new()),
-            dir_complete: AtomicBool::new(false),
-            ra_lock: SleepMutex::new(()),
-            dirty_gen: AtomicU64::new(0),
-        });
-        let mut map = self.inodes.write();
-        if let Some(existing) = map.get(&ino) {
-            return Ok(existing.clone());
+            let node = Arc::new(Ext4Inode {
+                fs: self.clone(),
+                ino,
+                inner: RawSpinLock::new(InodeMeta {
+                    mode,
+                    uid,
+                    gid,
+                    nlink,
+                    size,
+                    blocks,
+                    flags,
+                    atime,
+                    mtime,
+                    ctime,
+                    i_block,
+                }),
+                pages: RawRwLock::new(BTreeMap::new()),
+                dentries: RawRwLock::new(BTreeMap::new()),
+                dir_complete: AtomicBool::new(false),
+                dir_gen: AtomicU64::new(0),
+                unlinked: AtomicBool::new(false),
+                ra_lock: SleepMutex::new(()),
+                dirty_gen: AtomicU64::new(0),
+            });
+            let mut map = self.inodes.write();
+            if let Some(existing) = map.get(&ino) {
+                return Ok(existing.clone());
+            }
+            // If any unlink happened while we read the inode table without `meta_lock`,
+            // retry instead of caching a potentially-unlinked duplicate `Arc<Ext4Inode>`.
+            if self.unlink_gen.load(Ordering::Acquire) != ug_before {
+                drop(map);
+                continue;
+            }
+            map.insert(ino, node.clone());
+            return Ok(node);
         }
-        map.insert(ino, node.clone());
-        Ok(node)
     }
 
     fn free_extent_node(&self, node_buf: &[u8]) -> KResult<()> {
@@ -1625,6 +1736,7 @@ pub fn mount(dev: Arc<dyn BlockDevice>) -> KResult<Arc<dyn Inode>> {
         next_alloc_inode_bit: AtomicU32::new(0),
         dirty_gen: AtomicU64::new(1),
         synced_gen: AtomicU64::new(1),
+        unlink_gen: AtomicU64::new(0),
         recover_set: AtomicBool::new(needs_recover),
         meta_lock: SleepMutex::new(()),
         journal: SleepMutex::new(None),
@@ -1633,6 +1745,7 @@ pub fn mount(dev: Arc<dyn BlockDevice>) -> KResult<Arc<dyn Inode>> {
         cache_max_blocks,
         dirty_data_max_blocks: (cache_max_blocks / 4).clamp(1024, 32_768),
         inodes: RawRwLock::new(BTreeMap::new()),
+        orphans: RawSpinLock::new(BTreeMap::new()),
     };
 
     if !fs_inner.read_only && has_journal && journal_inum != 0 {
