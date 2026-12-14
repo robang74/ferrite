@@ -547,7 +547,10 @@ impl Drop for NvFile {
             if id != 0 { close_gpu_by_id(id); }
         }
         let posting = unsafe { AtomicI32::from_ptr(NVFP_EVENT_POSTING_REFCOUNT.ptr(self.nvfp.as_ptr() as *const u8)) };
-        while posting.load(Ordering::Acquire) != 0 { core::hint::spin_loop() }
+        let deadline = crate::time::now().saturating_add(5_000_000_000);
+        while posting.load(Ordering::Acquire) != 0 && crate::time::now() < deadline {
+            if super::os::may_sleep() { crate::task::sched::schedule(); } else { core::hint::spin_loop(); }
+        }
         let mut n = self.file_mapping_list;
         while !n.is_null() {
             unsafe {

@@ -153,7 +153,9 @@ impl Socket {
             // whole messages
             let (target, from) = self.target(to)?;
             let need = total;
-            if need > target.inner.lock().rcvbuf.max(self.inner.lock().sndbuf) { return Err(EMSGSIZE) }
+            let rcvbuf = target.inner.lock().rcvbuf;
+            let sndbuf = self.inner.lock().sndbuf;
+            if need > rcvbuf.max(sndbuf) { return Err(EMSGSIZE) }
             let mut data = alloc::vec![0u8; total];
             src.get(0, &mut data)?;
             let deadline = if timeo != 0 { Some(crate::time::now() + timeo) } else { None };
@@ -196,22 +198,36 @@ impl Socket {
             }).map_err(|e| if e == ETIMEDOUT { EAGAIN } else { e }).and_then(|x| x);
             let (peer, space) = match r {
                 Ok(x) => x,
-                Err(e) if done > 0 && e != EPIPE => return Ok(done),
-                Err(e) if done > 0 => { let _ = e; return Ok(done) }
+                Err(_) if done > 0 => return Ok(done),
                 Err(e) => return Err(self.pipe_err(e, flags)),
             };
             let n = (total - done).min(space).min(65536);
-            let mut data = alloc::vec![0u8; n];
-            if let Err(e) = src.get(done, &mut data) { return if done > 0 { Ok(done) } else { Err(e) } }
             let fdv = fds.take().unwrap_or_default();
-            let mut pi = peer.inner.lock();
-            pi.rx_bytes += n;
-            match pi.rx.back_mut() {
-                // coalesce small writes into the tail message
-                Some(last) if fdv.is_empty() && last.fds.is_empty() && last.cred.pid == cred.pid && last.data.len() < 65536 => last.data.extend_from_slice(&data),
-                _ => pi.rx.push_back(Msg { data, off: 0, fds: fdv, cred, from: Vec::new() }),
+            if n <= 4096 && fdv.is_empty() {
+                // Zero-alloc stack path for common small Wayland/D-Bus stream writes.
+                let mut stack_buf = [0u8; 4096];
+                if let Err(e) = src.get(done, &mut stack_buf[..n]) {
+                    return if done > 0 { Ok(done) } else { Err(e) };
+                }
+                let mut pi = peer.inner.lock();
+                pi.rx_bytes += n;
+                match pi.rx.back_mut() {
+                    Some(last) if last.fds.is_empty() && last.cred.pid == cred.pid && last.data.len() < 65536 => {
+                        last.data.extend_from_slice(&stack_buf[..n]);
+                    }
+                    _ => pi.rx.push_back(Msg { data: stack_buf[..n].to_vec(), off: 0, fds: Vec::new(), cred, from: Vec::new() }),
+                }
+            } else {
+                let mut data = alloc::vec![0u8; n];
+                if let Err(e) = src.get(done, &mut data) { return if done > 0 { Ok(done) } else { Err(e) } }
+                let mut pi = peer.inner.lock();
+                pi.rx_bytes += n;
+                match pi.rx.back_mut() {
+                    // coalesce small writes into the tail message
+                    Some(last) if fdv.is_empty() && last.fds.is_empty() && last.cred.pid == cred.pid && last.data.len() < 65536 => last.data.extend_from_slice(&data),
+                    _ => pi.rx.push_back(Msg { data, off: 0, fds: fdv, cred, from: Vec::new() }),
+                }
             }
-            drop(pi);
             peer.wq.wake_all();
             done += n;
             if done == total { return Ok(done) }
@@ -268,8 +284,9 @@ impl Socket {
                 peer = i.peer.clone();
                 let passcred = i.passcred;
                 if self.ty == SOCK_STREAM {
-                    while got.n + chunks.iter().map(|c| c.len()).sum::<usize>() < len {
-                        let want = len - got.n - chunks.iter().map(|c| c.len()).sum::<usize>();
+                    let mut taken = 0usize;
+                    while got.n + taken < len {
+                        let want = len - got.n - taken;
                         let Some(m) = i.rx.front_mut() else { break };
                         // never merge across a message carrying descriptors
                         if (got.n > 0 || !chunks.is_empty()) && !m.fds.is_empty() { break }
@@ -292,6 +309,7 @@ impl Socket {
                             m.off += n;
                             if m.off == m.data.len() { i.rx.pop_front(); }
                         }
+                        taken += n;
                         i.rx_bytes -= n;
                     }
                 } else if peek {
@@ -646,7 +664,11 @@ fn accept(fd: i32, addr: u64, lenp: u64, flags: u32) -> KResult<i64> {
         if nb { return Some(Err(EAGAIN)) }
         None
     })??;
-    let peer_addr = srv.inner.lock().peer.upgrade().map(|p| p.inner.lock().addr.clone()).unwrap_or_default();
+    // Wake any `connect()` callers blocked on a full backlog.
+    s.wq.wake_all();
+    // Drop srv.inner before locking or dropping peer Arc<Socket> (Socket::drop re-locks peer.inner).
+    let peer = srv.inner.lock().peer.upgrade();
+    let peer_addr = peer.map(|p| p.inner.lock().addr.clone()).unwrap_or_default();
     let fd = install(srv, flags)?;
     put_addr(addr, lenp, if peer_addr.is_empty() { &UNNAMED } else { &peer_addr })?;
     Ok(fd as i64)
@@ -772,12 +794,6 @@ pub fn dispatch(nr: u64, a: [u64; 6]) -> KResult<i64> {
         let f = File::new(node, O_RDWR | nonblock, b"socket:[netlink]".to_vec())?;
         return Ok(current().fdt().lock().alloc(f, ty & SOCK_CLOEXEC != 0)? as i64);
     }
-    if nr != 41 && nr != 53 {
-        if let Ok(f) = crate::syscall::fs::file(fd) {
-            if let Some(s) = f.inode.as_any().downcast_ref::<NetlinkRoute>() { return netlink::dispatch_route(nr, a, &f, s) }
-            if let Some(s) = f.inode.as_any().downcast_ref::<Uevent>() { return netlink::dispatch_uevent(nr, a, &f, s) }
-        }
-    }
     if nr == 41 && (a[0] == crate::inet::AF_INET as u64 || a[0] == crate::inet::AF_INET6 as u64) {
         let ty = a[1] as u32;
         if ty & !(0xf | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 { return Err(EINVAL) }
@@ -785,8 +801,11 @@ pub fn dispatch(nr: u64, a: [u64; 6]) -> KResult<i64> {
         return Ok(crate::inet::install_new(s, ty)? as i64);
     }
     if nr != 41 && nr != 53 {
+        // Single FD table lookup for Netlink / Inet dispatch instead of repeating `file(fd)`.
         if let Ok(f) = crate::syscall::fs::file(fd) {
             if let Some(s) = f.inode.as_any().downcast_ref::<crate::inet::Sock>() { return crate::inet::dispatch(nr, a, &f, s) }
+            if let Some(s) = f.inode.as_any().downcast_ref::<NetlinkRoute>() { return netlink::dispatch_route(nr, a, &f, s) }
+            if let Some(s) = f.inode.as_any().downcast_ref::<Uevent>() { return netlink::dispatch_uevent(nr, a, &f, s) }
         }
     }
     if nr == 53 && (a[0] == crate::inet::AF_INET as u64 || a[0] == crate::inet::AF_INET6 as u64) { return Err(EOPNOTSUPP) }

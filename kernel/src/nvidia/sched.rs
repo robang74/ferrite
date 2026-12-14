@@ -142,16 +142,30 @@ pub unsafe extern "C" fn nv_stop_rc_timer(nv: *mut c_void) -> i32 {
     0
 }
 
-// Latched completion wait queue (`struct completion` semantics!)
+// Counting completion wait queue (matching Linux `init_completion` / `wait_for_completion` / `complete`)
 struct OsWaitQueue {
-    done: AtomicBool,
+    done: core::sync::atomic::AtomicU32,
     wq: WaitQueue,
+}
+
+impl OsWaitQueue {
+    #[inline]
+    fn try_consume(&self) -> bool {
+        let mut cur = self.done.load(Ordering::Acquire);
+        while cur > 0 {
+            match self.done.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+        false
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn os_alloc_wait_queue(out: *mut *mut c_void) -> NvStatus {
     if out.is_null() { return NV_ERR_INVALID_ARGUMENT }
-    let q = Box::new(OsWaitQueue { done: AtomicBool::new(false), wq: WaitQueue::new() });
+    let q = Box::new(OsWaitQueue { done: core::sync::atomic::AtomicU32::new(0), wq: WaitQueue::new() });
     unsafe { *out = Box::into_raw(q) as *mut c_void };
     NV_OK
 }
@@ -163,9 +177,10 @@ pub unsafe extern "C" fn os_free_wait_queue(q: *mut c_void) {
 pub unsafe extern "C" fn os_wait_uninterruptible(q: *mut c_void) {
     if q.is_null() { return }
     let q = unsafe { &*(q as *const OsWaitQueue) };
-    while !q.done.load(Ordering::Acquire) {
+    while !q.try_consume() {
         if may_sleep() {
-            wait_uninterruptible(&[&q.wq], || if q.done.load(Ordering::Acquire) { Some(()) } else { None });
+            wait_uninterruptible(&[&q.wq], || if q.try_consume() { Some(()) } else { None });
+            return;
         } else {
             cpu::pause();
         }
@@ -179,8 +194,8 @@ pub unsafe extern "C" fn os_wait_interruptible(q: *mut c_void) {
 pub unsafe extern "C" fn os_wake_up(q: *mut c_void) {
     if q.is_null() { return }
     let q = unsafe { &*(q as *const OsWaitQueue) };
-    q.done.store(true, Ordering::Release);
-    q.wq.wake_all();
+    q.done.fetch_add(1, Ordering::Release);
+    q.wq.wake_one();
 }
 
 // Dedicated kernel workqueue (`os_work_queue`)

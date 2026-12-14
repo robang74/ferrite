@@ -469,8 +469,8 @@ impl Igc {
         r.w(RXCSUM, r.r(RXCSUM) | 1 << 8 | 1 << 9); // IPOFL, TUOFL
         r.w(RXDCTL, QUEUE_ENABLE | WTHRESH.load(Ordering::Relaxed) << 16 | 8 << 8 | 8);
         poll(100, 10, || r.r(RXDCTL) & QUEUE_ENABLE != 0);
-        // receiver: EN, broadcast, strip CRC; no long packets, no loopback
-        r.w(RCTL, 1 << 1 | 1 << 15 | 1 << 26);
+        // receiver: EN, multicast promiscuous (MPE), broadcast (BAM), strip CRC (SECRC)
+        r.w(RCTL, 1 << 1 | 1 << 4 | 1 << 15 | 1 << 26);
         for i in 0..RXN { rx.post(i); }
         fence(Ordering::Release);
         r.w(RDT, (RXN - 1) as u32); // one descriptor always held back

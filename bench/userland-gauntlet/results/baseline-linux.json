@@ -1,0 +1,469 @@
+{
+  "label": "baseline-linux",
+  "system": {
+    "sysname": "Linux",
+    "nodename": "archlinux",
+    "release": "7.3.7-arch1-1",
+    "version": "#1 SMP PREEMPT_DYNAMIC Fri, 04 Dec 2026 16:41:30 +0000",
+    "machine": "x86_64",
+    "ncpu": 24,
+    "cpu_model": "13th Gen Intel(R) Core(TM) i7-13700",
+    "mem_total_mb": 128521,
+    "wayland_display": "wayland-1",
+    "session_type": "wayland",
+    "gcc": "gcc (GCC) 16.2.1 20260810",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25) (Arch Linux rust 1:1.100.1-1)",
+    "helium": "Helium 0.22.7.1 (Chromium 158.0.8127.107)",
+    "obs": "OBS Studio - 33.0.3",
+    "ffmpeg": "ffmpeg version n9.1 Copyright (c) 2000-2026 the FFmpeg developers",
+    "timestamp": "2026-12-13T13:53:19-0800"
+  },
+  "stages": {
+    "helium": {
+      "runs": [
+        {
+          "run": 1,
+          "cold_cdp_ready_ms": 171.8,
+          "dom_heavy": {
+            "wall_ms": 127.17,
+            "dom_interactive_ms": 38.4,
+            "dcl_ms": 38.4,
+            "load_event_ms": 55.0,
+            "layout_s": 0.0964,
+            "recalc_style_s": 0.0163,
+            "script_s": 0.0012,
+            "js_heap_mib": 0.99
+          },
+          "interactive_raf": {
+            "js_compute_ms": 26.6,
+            "anim_total_ms": 796.0,
+            "fps": 111.81,
+            "frame_mean_ms": 9.18,
+            "frame_p95_ms": 8.46,
+            "frame_p99_ms": 35.38,
+            "frame_max_ms": 49.9,
+            "dropped_gt25ms": 2
+          },
+          "nav5_total_ms": 1520.47,
+          "nav5_avg_ms": 288.68,
+          "web_nav_ms": {
+            "example_com": 151.08,
+            "hn": 122.42
+          },
+          "proc_tree": {
+            "procs": 15,
+            "threads": 204,
+            "rss_mib": 2144.38,
+            "utime_s": 4.43,
+            "stime_s": 1.14,
+            "vol_ctx": 6249,
+            "invol_ctx": 430
+          },
+          "shutdown_ms": 15.35
+        },
+        {
+          "run": 2,
+          "cold_cdp_ready_ms": 165.1,
+          "dom_heavy": {
+            "wall_ms": 126.05,
+            "dom_interactive_ms": 37.9,
+            "dcl_ms": 38.0,
+            "load_event_ms": 54.5,
+            "layout_s": 0.0966,
+            "recalc_style_s": 0.0163,
+            "script_s": 0.001,
+            "js_heap_mib": 0.99
+          },
+          "interactive_raf": {
+            "js_compute_ms": 26.7,
+            "anim_total_ms": 791.7,
+            "fps": 112.42,
+            "frame_mean_ms": 9.17,
+            "frame_p95_ms": 8.4,
+            "frame_p99_ms": 27.92,
+            "frame_max_ms": 50.1,
+            "dropped_gt25ms": 1
+          },
+          "nav5_total_ms": 1480.71,
+          "nav5_avg_ms": 282.43,
+          "web_nav_ms": {
+            "example_com": 107.35,
+            "hn": 122.98
+          },
+          "proc_tree": {
+            "procs": 15,
+            "threads": 204,
+            "rss_mib": 2079.57,
+            "utime_s": 4.34,
+            "stime_s": 1.12,
+            "vol_ctx": 6098,
+            "invol_ctx": 444
+          },
+          "shutdown_ms": 15.33
+        }
+      ],
+      "summary": {
+        "cold_cdp_ready_ms": 168.45,
+        "dom_heavy_wall_ms": 126.61,
+        "js_compute_ms": 26.65,
+        "raf_fps": 112.12,
+        "raf_p95_ms": 8.43,
+        "raf_p99_ms": 31.65,
+        "nav5_total_ms": 1500.59,
+        "rss_mib": 2111.98,
+        "shutdown_ms": 15.34
+      }
+    },
+    "obs": {
+      "runs": [
+        {
+          "run": 1,
+          "milestones": {
+            "qt_platform_ms": 74.91,
+            "opengl_ready_ms": 177.36,
+            "video_init_ms": 194.07,
+            "startup_complete_ms": 1558.14
+          },
+          "idle_cpu_pct": 4.49,
+          "idle_ctx_per_s": 62.9,
+          "peak_rss_mib": 350.17,
+          "peak_threads": 17,
+          "jitter": {
+            "samples": 311,
+            "p50_ms": 0.055,
+            "p95_ms": 0.065,
+            "p99_ms": 0.104,
+            "max_ms": 0.111,
+            "stalls_gt25ms": 0
+          },
+          "shutdown_ms": 163.54
+        },
+        {
+          "run": 2,
+          "milestones": {
+            "qt_platform_ms": 78.23,
+            "opengl_ready_ms": 189.6,
+            "video_init_ms": 206.42,
+            "startup_complete_ms": 1593.18
+          },
+          "idle_cpu_pct": 4.49,
+          "idle_ctx_per_s": 60.7,
+          "peak_rss_mib": 351.73,
+          "peak_threads": 16,
+          "jitter": {
+            "samples": 311,
+            "p50_ms": 0.059,
+            "p95_ms": 0.143,
+            "p99_ms": 0.149,
+            "max_ms": 0.161,
+            "stalls_gt25ms": 0
+          },
+          "shutdown_ms": 163.72
+        }
+      ],
+      "summary": {
+        "opengl_ready_ms": 183.48,
+        "startup_complete_ms": 1575.66,
+        "idle_cpu_pct": 4.49,
+        "peak_rss_mib": 350.95,
+        "jitter_p99_ms": 0.13,
+        "shutdown_ms": 163.63
+      }
+    },
+    "ffmpeg": {
+      "frames": 360,
+      "runs": [
+        {
+          "wall_s": 0.9501,
+          "user_s": 11.4811,
+          "sys_s": 0.2466,
+          "sys_pct": 2.1,
+          "parallelism": 12.34,
+          "max_rss_mib": 1218.88,
+          "minflt": 38273,
+          "majflt": 0,
+          "nvcsw": 33068,
+          "nivcsw": 4761,
+          "jitter": {
+            "samples": 95,
+            "p50_ms": 0.065,
+            "p95_ms": 0.084,
+            "p99_ms": 0.122,
+            "max_ms": 0.274,
+            "stalls_gt25ms": 0
+          },
+          "run": 1,
+          "encode_fps": 378.91
+        },
+        {
+          "wall_s": 0.9563,
+          "user_s": 11.5138,
+          "sys_s": 0.2355,
+          "sys_pct": 2.0,
+          "parallelism": 12.29,
+          "max_rss_mib": 1219.06,
+          "minflt": 38278,
+          "majflt": 0,
+          "nvcsw": 32759,
+          "nivcsw": 3287,
+          "jitter": {
+            "samples": 95,
+            "p50_ms": 0.065,
+            "p95_ms": 0.135,
+            "p99_ms": 0.73,
+            "max_ms": 0.93,
+            "stalls_gt25ms": 0
+          },
+          "run": 2,
+          "encode_fps": 376.45
+        },
+        {
+          "wall_s": 0.968,
+          "user_s": 11.6041,
+          "sys_s": 0.2422,
+          "sys_pct": 2.04,
+          "parallelism": 12.24,
+          "max_rss_mib": 1219.65,
+          "minflt": 38304,
+          "majflt": 0,
+          "nvcsw": 32806,
+          "nivcsw": 2738,
+          "jitter": {
+            "samples": 96,
+            "p50_ms": 0.066,
+            "p95_ms": 0.177,
+            "p99_ms": 0.508,
+            "max_ms": 1.246,
+            "stalls_gt25ms": 0
+          },
+          "run": 3,
+          "encode_fps": 371.9
+        }
+      ],
+      "summary": {
+        "wall_s": 0.956,
+        "encode_fps": 376.45,
+        "user_s": 11.514,
+        "sys_s": 0.242,
+        "sys_pct": 2.04,
+        "parallelism": 12.29,
+        "jitter_p99_ms": 0.508,
+        "jitter_max_ms": 0.93
+      }
+    },
+    "c_build": {
+      "ncpu": 24,
+      "lib_j1": {
+        "wall_s": 15.8475,
+        "user_s": 15.2279,
+        "sys_s": 0.5189,
+        "sys_pct": 3.3,
+        "parallelism": 0.99,
+        "max_rss_mib": 217.27,
+        "minflt": 350353,
+        "majflt": 0,
+        "nvcsw": 659,
+        "nivcsw": 612
+      },
+      "runs": [
+        {
+          "wall_s": 7.4911,
+          "user_s": 86.5182,
+          "sys_s": 2.4734,
+          "sys_pct": 2.78,
+          "parallelism": 11.88,
+          "max_rss_mib": 216.9,
+          "minflt": 1161049,
+          "majflt": 2,
+          "nvcsw": 2277,
+          "nivcsw": 14718,
+          "jitter": {
+            "samples": 742,
+            "p50_ms": 0.067,
+            "p95_ms": 0.139,
+            "p99_ms": 1.626,
+            "max_ms": 3.238,
+            "stalls_gt25ms": 0
+          },
+          "run": 1
+        },
+        {
+          "wall_s": 7.6709,
+          "user_s": 86.1586,
+          "sys_s": 2.4944,
+          "sys_pct": 2.81,
+          "parallelism": 11.56,
+          "max_rss_mib": 217.31,
+          "minflt": 1160905,
+          "majflt": 1,
+          "nvcsw": 2172,
+          "nivcsw": 15729,
+          "jitter": {
+            "samples": 760,
+            "p50_ms": 0.067,
+            "p95_ms": 0.146,
+            "p99_ms": 1.135,
+            "max_ms": 3.997,
+            "stalls_gt25ms": 0
+          },
+          "run": 2
+        },
+        {
+          "wall_s": 7.5772,
+          "user_s": 87.7399,
+          "sys_s": 2.5487,
+          "sys_pct": 2.82,
+          "parallelism": 11.92,
+          "max_rss_mib": 217.14,
+          "minflt": 1160162,
+          "majflt": 0,
+          "nvcsw": 2176,
+          "nivcsw": 14474,
+          "jitter": {
+            "samples": 751,
+            "p50_ms": 0.067,
+            "p95_ms": 0.118,
+            "p99_ms": 1.177,
+            "max_ms": 3.617,
+            "stalls_gt25ms": 0
+          },
+          "run": 3
+        }
+      ],
+      "summary": {
+        "lib_j1_wall_s": 15.8475,
+        "all_core_wall_s": 7.577,
+        "user_s": 86.518,
+        "sys_s": 2.494,
+        "sys_pct": 2.81,
+        "parallelism": 11.88,
+        "minflt": 1160905,
+        "jitter_p99_ms": 1.177,
+        "jitter_max_ms": 3.617
+      }
+    },
+    "rust_build": {
+      "ncpu": 24,
+      "clean_runs": [
+        {
+          "wall_s": 9.6645,
+          "user_s": 32.9523,
+          "sys_s": 1.1611,
+          "sys_pct": 3.4,
+          "parallelism": 3.53,
+          "max_rss_mib": 996.79,
+          "minflt": 665969,
+          "majflt": 624,
+          "nvcsw": 5577,
+          "nivcsw": 3084,
+          "jitter": {
+            "samples": 961,
+            "p50_ms": 0.06,
+            "p95_ms": 0.109,
+            "p99_ms": 0.145,
+            "max_ms": 0.495,
+            "stalls_gt25ms": 0
+          },
+          "run": 1
+        },
+        {
+          "wall_s": 9.1738,
+          "user_s": 32.8423,
+          "sys_s": 0.8888,
+          "sys_pct": 2.63,
+          "parallelism": 3.68,
+          "max_rss_mib": 998.03,
+          "minflt": 662326,
+          "majflt": 5,
+          "nvcsw": 3912,
+          "nivcsw": 1042,
+          "jitter": {
+            "samples": 911,
+            "p50_ms": 0.065,
+            "p95_ms": 0.14,
+            "p99_ms": 0.149,
+            "max_ms": 1.491,
+            "stalls_gt25ms": 0
+          },
+          "run": 2
+        }
+      ],
+      "incremental_runs": [
+        {
+          "wall_s": 7.7178,
+          "user_s": 29.6102,
+          "sys_s": 0.5434,
+          "sys_pct": 1.8,
+          "parallelism": 3.91,
+          "max_rss_mib": 985.93,
+          "minflt": 419518,
+          "majflt": 1,
+          "nvcsw": 916,
+          "nivcsw": 1007,
+          "jitter": {
+            "samples": 766,
+            "p50_ms": 0.065,
+            "p95_ms": 0.14,
+            "p99_ms": 0.148,
+            "max_ms": 1.633,
+            "stalls_gt25ms": 0
+          },
+          "run": 1
+        },
+        {
+          "wall_s": 7.8754,
+          "user_s": 30.0557,
+          "sys_s": 0.5629,
+          "sys_pct": 1.84,
+          "parallelism": 3.89,
+          "max_rss_mib": 983.8,
+          "minflt": 421777,
+          "majflt": 2,
+          "nvcsw": 964,
+          "nivcsw": 940,
+          "jitter": {
+            "samples": 782,
+            "p50_ms": 0.063,
+            "p95_ms": 0.145,
+            "p99_ms": 0.154,
+            "max_ms": 0.849,
+            "stalls_gt25ms": 0
+          },
+          "run": 2
+        },
+        {
+          "wall_s": 7.6313,
+          "user_s": 29.4808,
+          "sys_s": 0.488,
+          "sys_pct": 1.63,
+          "parallelism": 3.93,
+          "max_rss_mib": 965.23,
+          "minflt": 422061,
+          "majflt": 1,
+          "nvcsw": 864,
+          "nivcsw": 685,
+          "jitter": {
+            "samples": 757,
+            "p50_ms": 0.068,
+            "p95_ms": 0.143,
+            "p99_ms": 0.149,
+            "max_ms": 0.258,
+            "stalls_gt25ms": 0
+          },
+          "run": 3
+        }
+      ],
+      "summary": {
+        "clean_wall_s": 9.419,
+        "clean_user_s": 32.897,
+        "clean_sys_s": 1.025,
+        "clean_sys_pct": 3.01,
+        "clean_parallelism": 3.6,
+        "clean_jitter_p99_ms": 0.147,
+        "incr_wall_s": 7.718,
+        "incr_user_s": 29.61,
+        "incr_sys_s": 0.543
+      }
+    }
+  }
+}

@@ -277,6 +277,7 @@ impl Mm {
         };
         if !dirty.is_empty() {
             flush_all();
+            self.shootdown_others(addr, end);
             Self::flush_dirty(dirty)?;
         }
         Ok(())
@@ -1025,10 +1026,8 @@ impl Mm {
         let page = va & !0xfff;
         let inner = self.inner.read();
         let vma = find_vma(&inner.vmas, page)?;
-        let pte = paging::walk(self.pml4, page, false)?;
-        let entry = *pte;
-        if entry & P == 0 || (entry & SW_MMIO) == 0 { return None }
-        let pa = (entry & ADDR_MASK) | (va & 0xfff);
+        let (pa, entry) = paging::read_leaf_entry(self.pml4, va)?;
+        if (entry & SW_MMIO) == 0 { return None }
         let rem = vma.end.saturating_sub(va);
         Some((pa, rem))
     }
@@ -1232,12 +1231,10 @@ impl Mm {
         let mut out = Vec::new();
         let _inner = self.inner.read();
         while out.len() < len {
-            let page = addr & !4095;
             let off = (addr & 4095) as usize;
             let n = (len - out.len()).min(4096 - off);
-            let Some(pte) = paging::walk(self.pml4, page, false) else { break };
-            if *pte & P == 0 { break }
-            let pfn = ((*pte & ADDR_MASK) >> 12) as usize;
+            let Some(pa) = paging::translate_phys(self.pml4, addr) else { break };
+            let pfn = (pa >> 12) as usize;
             out.extend_from_slice(unsafe { core::slice::from_raw_parts(page_ptr(pfn).add(off), n) });
             addr += n as u64;
         }
@@ -1544,9 +1541,17 @@ pub fn page_fault(f: &mut TrapFrame) {
                 crate::println!("BUG: kernel uaccess #PF with IRQs disabled! addr={:#x} rip={:#x} rsp={:#x}", addr, f.rip, f.rsp);
             }
         }
+        if user {
+            crate::task::current().enter_kernel_acct();
+        }
         let r = if addr < USER_END { crate::task::current().mm_ref().fault(addr, write, exec) } else { Err(EFAULT) };
         cpu::irq_disable();
-        if r.is_ok() { return }
+        if r.is_ok() {
+            if user {
+                crate::task::current().minflt.fetch_add(1, Ordering::Relaxed);
+            }
+            return
+        }
         if let Some(fix) = fixup {
             f.rip = fix;
             return;

@@ -453,8 +453,8 @@ impl Inode for DrmFile {
                     p32(b, 8, fd as u32);
                 }
                 0x2e => p32(b, 0, self.handles.add(DmaBuf::import::<Bo>(g32(b, 8) as i32)?)), // PRIME_FD_TO_HANDLE
-                0xBF..=0xC5 | 0xCA..=0xCD => { self.syncobjs.ioctl(nr, b)?; }
-                0xC6..=0xC9 | 0xCF => return Err(EOPNOTSUPP), // MODE_*_LEASE / SYNCOBJ_EVENTFD
+                0xBF..=0xC5 | 0xCA..=0xCD | 0xCF => { self.syncobjs.ioctl(nr, b)?; }
+                0xC6..=0xC9 => return Err(EOPNOTSUPP), // MODE_*_LEASE
                 _ => self.mode_ioctl(nr, b)?,
             }
             Ok(0)

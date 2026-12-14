@@ -10,6 +10,7 @@ pub mod pipe;
 pub mod proc;
 pub mod locks;
 pub mod inotify;
+pub mod fuse;
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -447,9 +448,13 @@ pub fn umount(path: &[u8]) -> KResult<()> {
     if crate::arch::gdt::current_ptr() != 0 {
         let mnt_ns = crate::task::current().ns().mnt_ns.clone();
         if !mnt_ns.is_init {
-            let mut m = mnt_ns.mounts.lock();
-            let i = find_idx(&m).ok_or(EINVAL)?;
-            m.remove(i);
+            let removed = {
+                let mut m = mnt_ns.mounts.lock();
+                let i = find_idx(&m).ok_or(EINVAL)?;
+                m.remove(i)
+            };
+            fuse::on_umount(&removed.root);
+            drop(removed);
             return Ok(());
         }
     }
@@ -461,6 +466,7 @@ pub fn umount(path: &[u8]) -> KResult<()> {
         publish_mountpoints(m);
         r
     };
+    fuse::on_umount(&removed.root);
     drop(removed);
     Ok(())
 }

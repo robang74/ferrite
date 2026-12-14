@@ -79,6 +79,17 @@ pub fn sys_gettimeofday(tv: u64, tz: u64) -> R {
     if tz != 0 { uaccess::write(tz, &[0i32, 0])?; }
     Ok(0)
 }
+pub fn sys_settimeofday(tv: u64, _tz: u64) -> R {
+    if current().proc.euid() != 0 { return Err(EPERM) }
+    if tv != 0 {
+        let t: [i64; 2] = uaccess::read(tv)?;
+        if t[0] < 0 || t[1] < 0 || t[1] >= 1_000_000 { return Err(EINVAL) }
+        let ns = (t[0] as u64).saturating_mul(1_000_000_000).saturating_add((t[1] as u64) * 1000);
+        crate::time::set_realtime(ns);
+        super::poll::on_realtime_change();
+    }
+    Ok(0)
+}
 pub fn sys_time(t: u64) -> R {
     let s = (crate::time::realtime() / 1_000_000_000) as i64;
     if t != 0 { uaccess::write(t, &s)?; }

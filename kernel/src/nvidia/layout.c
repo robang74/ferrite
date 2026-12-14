@@ -504,5 +504,11 @@ int main(void)
     P("SYNCOBJ_SYNCFD_FD", i32, syncobj_get_syncfd, fd);
     P("SYNCOBJ_SYNCFD_POINT", u64, syncobj_get_syncfd, syncobj_point);
 #undef P
+    V("NV_I2C_CMD_READ", u32, NV_I2C_CMD_READ);
+    V("NV_I2C_CMD_WRITE", u32, NV_I2C_CMD_WRITE);
+    V("NV_I2C_CMD_SMBUS_READ", u32, NV_I2C_CMD_SMBUS_READ);
+    V("NV_I2C_CMD_SMBUS_WRITE", u32, NV_I2C_CMD_SMBUS_WRITE);
+    V("NV_I2C_CMD_SMBUS_QUICK_WRITE", u32, NV_I2C_CMD_SMBUS_QUICK_WRITE);
+    V("NV_I2C_CMD_SMBUS_QUICK_READ", u32, NV_I2C_CMD_SMBUS_QUICK_READ);
     return 0;
 }

@@ -155,45 +155,84 @@ impl Inode for EvdevOpen {
     fn kind(&self) -> u32 { S_IFCHR }
     fn seekable(&self) -> bool { false }
     fn read_at(&self, _off: u64, buf: &mut IoBuf, file: Option<&File>) -> KResult<usize> {
-        let ev_sz = core::mem::size_of::<InputEvent>();
-        if buf.len() < ev_sz { return Err(EINVAL) }
-        let max_ev = buf.len() / ev_sz;
+        const EV_SZ: usize = core::mem::size_of::<InputEvent>();
+        if buf.len() < EV_SZ { return Err(EINVAL) }
+        let max_ev = buf.len() / EV_SZ;
         let nonblock = file.map(|f| f.nonblock()).unwrap_or(false);
-        let batch: Vec<InputEvent> = wait_until(&[&self.dev.wq], None, || {
+        // Zero-alloc fast path for the common case (libinput reads <= 64 events at 1000 Hz)
+        // with O(1) index calculation instead of scanning all 2048 ring slots under `SpinLock`.
+        let mut stack_ev = [InputEvent::default(); 64];
+        let mut heap_ev: Vec<InputEvent> = Vec::new();
+        let count: usize = wait_until(&[&self.dev.wq], None, || {
             let cur = self.cursor.load(Ordering::Acquire);
             let r = self.dev.ring.lock();
             if self.grabbed_by_other() {
-                // events go to the grabbing client only
                 self.cursor.store(r.ready_seq, Ordering::Release);
                 return if nonblock { Some(Err(EAGAIN)) } else { None };
             }
             let ready = r.ready_seq;
-            let mut out = Vec::new();
+            if ready <= cur {
+                return if nonblock { Some(Err(EAGAIN)) } else { None };
+            }
+            let Some(&(first_seq, _)) = r.events.front() else {
+                return if nonblock { Some(Err(EAGAIN)) } else { None };
+            };
+            let start = (cur.saturating_add(1)).saturating_sub(first_seq) as usize;
+            let mut n = 0usize;
             let mut last_seq = cur;
-            for &(s, ev) in r.events.iter() {
-                if s > cur && s <= ready {
-                    out.push(ev);
+            heap_ev.clear();
+            let mut idx = start;
+            let rlen = r.events.len();
+            while idx < rlen && n < max_ev {
+                let (s, ev) = r.events[idx];
+                idx += 1;
+                if s > ready { break }
+                if s > cur {
+                    if n < stack_ev.len() {
+                        stack_ev[n] = ev;
+                    } else {
+                        if heap_ev.is_empty() {
+                            heap_ev.reserve(max_ev.min(rlen - start + n));
+                            heap_ev.extend_from_slice(&stack_ev);
+                        }
+                        heap_ev.push(ev);
+                    }
+                    n += 1;
                     last_seq = s;
-                    if out.len() >= max_ev { break }
                 }
             }
-            if !out.is_empty() {
+            if n > 0 {
                 self.cursor.store(last_seq, Ordering::Release);
-                return Some(Ok(out));
+                return Some(Ok(n));
             }
             if nonblock { return Some(Err(EAGAIN)) }
             None
         })??;
-        let mut bytes = Vec::with_capacity(batch.len() * ev_sz);
-        for ev in &batch {
-            bytes.extend_from_slice(&ev.tv_sec.to_ne_bytes());
-            bytes.extend_from_slice(&ev.tv_usec.to_ne_bytes());
-            bytes.extend_from_slice(&ev.typ.to_ne_bytes());
-            bytes.extend_from_slice(&ev.code.to_ne_bytes());
-            bytes.extend_from_slice(&ev.value.to_ne_bytes());
+        let slice: &[InputEvent] = if heap_ev.is_empty() { &stack_ev[..count] } else { &heap_ev[..count] };
+        let total = slice.len() * EV_SZ;
+        if slice.len() <= 64 {
+            let mut raw = [0u8; 64 * EV_SZ];
+            for (i, ev) in slice.iter().enumerate() {
+                let o = i * EV_SZ;
+                raw[o..o + 8].copy_from_slice(&ev.tv_sec.to_ne_bytes());
+                raw[o + 8..o + 16].copy_from_slice(&ev.tv_usec.to_ne_bytes());
+                raw[o + 16..o + 18].copy_from_slice(&ev.typ.to_ne_bytes());
+                raw[o + 18..o + 20].copy_from_slice(&ev.code.to_ne_bytes());
+                raw[o + 20..o + 24].copy_from_slice(&ev.value.to_ne_bytes());
+            }
+            buf.put(0, &raw[..total])?;
+        } else {
+            let mut bytes = Vec::with_capacity(total);
+            for ev in slice {
+                bytes.extend_from_slice(&ev.tv_sec.to_ne_bytes());
+                bytes.extend_from_slice(&ev.tv_usec.to_ne_bytes());
+                bytes.extend_from_slice(&ev.typ.to_ne_bytes());
+                bytes.extend_from_slice(&ev.code.to_ne_bytes());
+                bytes.extend_from_slice(&ev.value.to_ne_bytes());
+            }
+            buf.put(0, &bytes)?;
         }
-        buf.put(0, &bytes)?;
-        Ok(bytes.len())
+        Ok(total)
     }
     fn write_at(&self, _off: u64, src: &IoSrc, _f: Option<&File>) -> KResult<usize> { Ok(src.len()) }
     fn poll(&self, _f: &File) -> u32 {

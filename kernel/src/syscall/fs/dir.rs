@@ -278,43 +278,56 @@ pub fn sys_readlinkat(dirfd: i32, path: u64, buf: u64, size: usize) -> R {
 static DEVTMPFS: crate::sync::Once<Arc<dyn Inode>> = crate::sync::Once::new();
 pub fn set_devtmpfs(d: Arc<dyn Inode>) { DEVTMPFS.set(d); }
 
-pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> R {
+pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> R {
     let cur = current();
     let mnt_ns = cur.ns().mnt_ns.clone();
     let uns = cur.proc.user_ns();
-    if !crate::ns::ns_capable(&uns, cur.proc.keuid(), cur.proc.cap_eff(), &mnt_ns.user_ns, crate::ns::CAP_SYS_ADMIN) {
-        return Err(EPERM);
-    }
+    let has_cap = crate::ns::ns_capable(&uns, cur.proc.keuid(), cur.proc.cap_eff(), &mnt_ns.user_ns, crate::ns::CAP_SYS_ADMIN);
+    let typ = if fstype != 0 { read_cstr(fstype, 64)? } else { Vec::new() };
+    let is_fuse = flags & MS_BIND == 0 && (typ == b"fuse" || typ.starts_with(b"fuse."));
     let t = path_arg(target)?;
+    if !has_cap {
+        if !is_fuse {
+            return Err(EPERM);
+        }
+        // Allow unprivileged user FUSE mounts on directories owned by the caller.
+        let (mp, _) = fs::resolve(None, &t, true)?;
+        if !mp.is_dir() || mp.stat().uid != cur.proc.keuid() {
+            return Err(EPERM);
+        }
+    }
     if flags & MS_BIND != 0 {
         let source = path_arg(src)?;
         let (inode, _) = fs::resolve(None, &source, true)?;
         fs::mount(&t, inode, "bind", &source)?;
         return Ok(0);
     }
-    // Propagation flags (`MS_SHARED`/`PRIVATE`/`SLAVE`/`UNBINDABLE`/`REMOUNT`) without fstype.
-    let typ = if fstype != 0 { read_cstr(fstype, 64)? } else { Vec::new() };
     let source = if src != 0 { read_cstr(src, PATH_MAX)? } else { b"none".to_vec() };
-    let (root, name): (Arc<dyn Inode>, &'static str) = match &typ[..] {
-        b"proc" => (fs::proc::new_root_for(cur.proc.pid_ns.clone()), "proc"),
-        b"tmpfs" | b"ramfs" => (tmpfs::TmpDir::new_root_mode(0o1777), "tmpfs"),
-        b"devtmpfs" => (DEVTMPFS.get().clone(), "devtmpfs"),
-        b"sysfs" => (crate::sysfs::root(), "sysfs"),
-        b"devpts" => (tmpfs::TmpDir::new_root(), "devpts"),
-        b"ext4" => {
-            let dev = crate::blk::lookup_by_path(&source)?;
-            (fs::ext4::mount(dev)?, "ext4")
+    let (root, name): (Arc<dyn Inode>, &'static str) = if is_fuse {
+        let opts = if data != 0 { read_cstr(data, 4096)? } else { Vec::new() };
+        (fs::fuse::mount(&opts, cur.proc.keuid(), cur.proc.creds().egid)?, "fuse")
+    } else {
+        match &typ[..] {
+            b"proc" => (fs::proc::new_root_for(cur.proc.pid_ns.clone()), "proc"),
+            b"tmpfs" | b"ramfs" => (tmpfs::TmpDir::new_root_mode(0o1777), "tmpfs"),
+            b"devtmpfs" => (DEVTMPFS.get().clone(), "devtmpfs"),
+            b"sysfs" => (crate::sysfs::root(), "sysfs"),
+            b"devpts" => (tmpfs::TmpDir::new_root(), "devpts"),
+            b"ext4" => {
+                let dev = crate::blk::lookup_by_path(&source)?;
+                (fs::ext4::mount(dev)?, "ext4")
+            }
+            b"vfat" | b"fat32" => {
+                let dev = crate::blk::lookup_by_path(&source)?;
+                (fs::fat32::mount(dev)?, "vfat")
+            }
+            b"cgroup2" | b"cgroup" | b"mqueue" | b"debugfs" | b"securityfs" | b"pstore"
+            | b"bpf" | b"tracefs" | b"configfs" | b"fusectl" | b"hugetlbfs" => {
+                (tmpfs::TmpDir::new_root(), "tmpfs")
+            }
+            b"" => return Ok(0),
+            _ => return Err(ENODEV),
         }
-        b"vfat" | b"fat32" => {
-            let dev = crate::blk::lookup_by_path(&source)?;
-            (fs::fat32::mount(dev)?, "vfat")
-        }
-        b"cgroup2" | b"cgroup" | b"mqueue" | b"debugfs" | b"securityfs" | b"pstore"
-        | b"bpf" | b"tracefs" | b"configfs" | b"fusectl" | b"hugetlbfs" => {
-            (tmpfs::TmpDir::new_root(), "tmpfs")
-        }
-        b"" => return Ok(0),
-        _ => return Err(ENODEV),
     };
     fs::mount(&t, root, name, &source)?;
     Ok(0)
@@ -324,11 +337,18 @@ pub fn sys_umount(target: u64, _flags: u32) -> R {
     let cur = current();
     let mnt_ns = cur.ns().mnt_ns.clone();
     let uns = cur.proc.user_ns();
-    if !crate::ns::ns_capable(&uns, cur.proc.keuid(), cur.proc.cap_eff(), &mnt_ns.user_ns, crate::ns::CAP_SYS_ADMIN) {
-        return Err(EPERM);
-    }
+    let has_cap = crate::ns::ns_capable(&uns, cur.proc.keuid(), cur.proc.cap_eff(), &mnt_ns.user_ns, crate::ns::CAP_SYS_ADMIN);
     let t = path_arg(target)?;
-    if mnt_ns.is_init {
+    if !has_cap {
+        let (inode, _) = fs::resolve(None, &t, true)?;
+        let owned_fuse = inode.as_any().downcast_ref::<fs::fuse::FuseInode>()
+            .map(|fi| fi.owner_uid() == cur.proc.keuid())
+            .unwrap_or(false);
+        if !owned_fuse {
+            return Err(EPERM);
+        }
+    }
+    if mnt_ns.is_init && has_cap {
         crate::fs::ext4::sync_all(true);
     }
     fs::umount(&t)?;

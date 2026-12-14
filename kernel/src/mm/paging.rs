@@ -192,6 +192,27 @@ pub fn pde(pml4: u64, va: u64, create: bool) -> Option<&'static mut u64> {
     Some(&mut t[((va >> 21) & 511) as usize])
 }
 
+/// Read-only virtual-to-physical translation returning `(phys_addr, leaf_flags)`.
+/// Supports both 4 KiB and 2 MiB pages without ever splitting 2 MiB huge PDEs,
+/// so it is safe to call under `Mm::inner.read()`.
+pub fn read_leaf_entry(pml4: u64, va: u64) -> Option<(u64, u64)> {
+    let pde = *pde(pml4, va, false)?;
+    if pde & P == 0 { return None }
+    if pde & PS != 0 {
+        return Some(((pde & HUGE_ADDR_MASK) | (va & 0x1f_ffff), pde));
+    }
+    let pt = table(pde & ADDR_MASK);
+    let pte = pt[((va >> 12) & 511) as usize];
+    if pte & P == 0 { return None }
+    Some(((pte & ADDR_MASK) | (va & 4095), pte))
+}
+
+/// Read-only virtual-to-physical translation supporting both 4 KiB and 2 MiB pages.
+/// Never splits 2 MiB huge PDEs, so it is safe to call under `Mm::inner.read()`.
+pub fn translate_phys(pml4: u64, va: u64) -> Option<u64> {
+    read_leaf_entry(pml4, va).map(|(pa, _)| pa)
+}
+
 pub const HUGE_ADDR_MASK: u64 = 0x000f_ffff_ffe0_0000;
 
 /// Turn a huge PDE into a page table of 512 PTEs with the same flags.

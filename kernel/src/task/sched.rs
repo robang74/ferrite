@@ -4,7 +4,7 @@
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::arch::{cpu, gdt, smp};
 use crate::sync::{CachePadded, SpinLock};
 use super::{State, Task, ON_CPU_OFF, ON_CPU_ON, ON_CPU_WAKE_PENDING};
@@ -14,9 +14,83 @@ pub const SLICE_NS: u64 = 4_000_000;
 /// sender off the CPU on every single write; ping-pong workloads still switch
 /// immediately when the waker blocks.
 pub const WAKEUP_GRAN_NS: u64 = 1_000_000;
-/// Minimum runtime after a task is picked before wakeup preemption fires
+/// Minimum runtime after a task is picked before ordinary wakeup preemption fires
 /// (Linux EEVDF `RUN_TO_PARITY`); ping-pong wakers still switch immediately on block.
 pub const MIN_RUN_NS: u64 = 750_000;
+/// Interactive sleeper threshold: a `SCHED_OTHER` task that slept >= 2 ms
+/// (compositor vblank, input event, UI frame callback) bypasses `MIN_RUN_NS`
+/// to preempt continuous batch burners immediately without hurting throughput.
+pub const INTERACTIVE_SLEEP_NS: u64 = 2_000_000;
+/// Scheduling policy constants (Linux `<uapi/linux/sched.h>`).
+pub const SCHED_OTHER: u8 = 0;
+pub const SCHED_FIFO: u8 = 1;
+pub const SCHED_RR: u8 = 2;
+pub const SCHED_BATCH: u8 = 3;
+pub const SCHED_IDLE: u8 = 5;
+pub const SCHED_RESET_ON_FORK: u32 = 0x4000_0000;
+/// RT safety bandwidth throttle (95 ms max continuous RT runtime per 100 ms window,
+/// matching Linux `sched_rt_runtime_us = 950000 / 1000000`) so a buggy RT spin loop
+/// can never hard-lock a CPU.
+pub const RT_PERIOD_NS: u64 = 100_000_000;
+pub const RT_RUNTIME_LIMIT_NS: u64 = 95_000_000;
+
+/// Standard Linux CFS `sched_prio_to_weight[40]` for `nice` `-20..=+19` (~1.25x per level).
+const PRIO_TO_WEIGHT: [u32; 40] = [
+    /* -20 */ 88761, 71755, 56483, 46273, 36291,
+    /* -15 */ 29154, 23254, 18705, 14949, 11916,
+    /* -10 */  9548,  7620,  6100,  4904,  3906,
+    /*  -5 */  3121,  2501,  1991,  1586,  1277,
+    /*   0 */  1024,   820,   655,   526,   423,
+    /*   5 */   335,   272,   215,   172,   137,
+    /*  10 */   110,    87,    70,    56,    45,
+    /*  15 */    36,    29,    23,    18,    15,
+];
+
+/// Scale physical runtime `dt` by CFS `nice` weight (`nice == 0` is zero-cost).
+#[inline(always)]
+fn scale_vruntime_delta(dt: u64, nice: i32) -> u64 {
+    if nice == 0 || dt == 0 { return dt }
+    let w = PRIO_TO_WEIGHT[(nice.clamp(-20, 19) + 20) as usize] as u128;
+    ((dt as u128 * 1024) / w).max(1) as u64
+}
+
+#[inline]
+fn slice_deadline_for(t: &Task, now_ns: u64, more: bool) -> u64 {
+    if t.active_rt_prio(now_ns) > 0 {
+        let pstart = t.rt_period_start.load(Ordering::Relaxed);
+        let used = if pstart != 0 && now_ns.saturating_sub(pstart) < RT_PERIOD_NS {
+            t.rt_runtime_ns.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        let rem_rt = RT_RUNTIME_LIMIT_NS.saturating_sub(used).max(SLICE_NS);
+        if t.sched_policy.load(Ordering::Relaxed) == SCHED_RR && more {
+            now_ns + SLICE_NS.min(rem_rt)
+        } else {
+            now_ns + rem_rt
+        }
+    } else if more {
+        now_ns + SLICE_NS
+    } else {
+        u64::MAX
+    }
+}
+
+/// Unified scheduler tier rank:
+/// - `0`: `SCHED_IDLE`
+/// - `1`: `SCHED_OTHER` / `SCHED_BATCH` (and temporarily throttled RT)
+/// - `3..=101`: active `SCHED_FIFO` / `SCHED_RR` (`2 + rt_prio`)
+#[inline(always)]
+fn task_class_rank(t: &Task, now_ns: u64) -> u8 {
+    let rt = t.active_rt_prio(now_ns);
+    if rt > 0 {
+        2 + rt
+    } else if t.is_idle_policy() {
+        0
+    } else {
+        1
+    }
+}
 /// Adaptive guest `cpuidle-haltpoll` parameters (Linux `haltpoll` governor):
 /// grow up to 200 us on UP (50 us on SMP) during rapid IRQ/RX/futex wakeups
 /// to avoid KVM `HLT` + APIC ICR VM-exits, and decay to 0 when genuinely idle.
@@ -25,12 +99,20 @@ const HALT_POLL_MAX_UP_NS: u64 = 200_000;
 const HALT_POLL_START_SMP_NS: u64 = 4_000;
 const HALT_POLL_MAX_SMP_NS: u64 = 50_000;
 
-struct RunQueue { q: VecDeque<Arc<Task>> }
+struct RunQueue {
+    q: VecDeque<Arc<Task>>,
+    min_vruntime: u64,
+}
 static RQS: [CachePadded<SpinLock<RunQueue>>; smp::MAX_CPUS] =
-    [const { CachePadded::new(SpinLock::new(RunQueue { q: VecDeque::new() })) }; smp::MAX_CPUS];
+    [const { CachePadded::new(SpinLock::new(RunQueue { q: VecDeque::new(), min_vruntime: 0 })) }; smp::MAX_CPUS];
 /// Bitmask of CPUs whose local run queue currently has >= 1 runnable task.
 static RQ_NONEMPTY: AtomicU64 = AtomicU64::new(0);
-static MIN_VRUNTIME: AtomicU64 = AtomicU64::new(0);
+/// Lock-free per-CPU queued task counts (strictly synced under `RQS[c]`).
+static RQ_LEN: [AtomicU32; smp::MAX_CPUS] = [const { AtomicU32::new(0) }; smp::MAX_CPUS];
+/// Lock-free mirror of each CPU's monotonic `RunQueue::min_vruntime`.
+static RQ_MIN_VR: [AtomicU64; smp::MAX_CPUS] = [const { AtomicU64::new(0) }; smp::MAX_CPUS];
+/// Bitmask of E-cores currently running a P-core-allowed task (for ITMT misfit pull).
+static E_MIGRABLE: AtomicU64 = AtomicU64::new(0);
 /// Bitmask of CPUs currently idle (polling or halted) in `idle_loop()`.
 static IDLE_CPUS: AtomicU64 = AtomicU64::new(0);
 /// Bitmask of idle CPUs actively polling `PerCpu::need_resched` (or in `MWAIT`):
@@ -147,7 +229,10 @@ fn switch_bases_noirq(next: &Task) {
 
 #[inline(always)] pub fn set_need_resched() { gdt::percpu().need_resched.store(true, Ordering::Relaxed); }
 #[inline(always)] pub fn need_resched() -> bool { gdt::need_resched() }
-#[inline(always)] pub fn min_vruntime() -> u64 { MIN_VRUNTIME.load(Ordering::Relaxed) }
+#[inline(always)] pub fn min_vruntime() -> u64 {
+    let c = (gdt::cpu_id_safe() as usize).min(smp::MAX_CPUS - 1);
+    RQ_MIN_VR[c].load(Ordering::Relaxed)
+}
 
 /// Wake remote CPU `target`: sets `target`'s `PerCpu::need_resched` first (wakes
 /// `POLLING_CPUS` / `MWAIT` CPUs in ~20 ns with ZERO IPI), falling back to an
@@ -161,25 +246,26 @@ fn kick_cpu(target: usize) {
     }
 }
 
-/// Choose target CPU for a waking or migrated task in Intel ITMT order:
+/// Choose target CPU for a waking, newly forked, or migrated task in Intel ITMT order:
 /// 1) cache-warm `last_cpu` if idle and P-core (or uniform);
 /// 2) any idle P-core (on hybrid P/E CPUs);
 /// 3) any idle allowed CPU (E-core or uniform);
-/// 4) `my_cpu` if allowed (zero remote RQ lock bounce), else `last_cpu` / first allowed.
+/// 4) when all allowed CPUs are busy: least-loaded allowed CPU (min `RQ_LEN`,
+///    breaking ties toward P-cores, then cache-warm/local or spread for forks).
 #[inline]
-fn pick_target_cpu(t: &Task, my_cpu: usize) -> (usize, bool) {
+fn pick_target_cpu(t: &Task, my_cpu: usize, is_new: bool, prefer_local: bool) -> (usize, bool) {
     let online = smp::online_mask();
     let aff = t.cpu_affinity.load(Ordering::Relaxed) & online;
     let aff = if aff == 0 { online } else { aff };
     let last = t.last_cpu.load(Ordering::Relaxed) as usize;
+    let p_mask = smp::p_core_mask();
     let idle = IDLE_CPUS.load(Ordering::Acquire) & aff;
     if idle != 0 {
-        let p_mask = smp::p_core_mask();
         let idle_p = idle & p_mask;
         let pool = if idle_p != 0 { idle_p } else { idle };
-        let target = if last < smp::MAX_CPUS && (pool & (1u64 << last)) != 0 {
+        let target = if !is_new && last < smp::MAX_CPUS && (pool & (1u64 << last)) != 0 {
             last
-        } else if (pool & (1u64 << my_cpu)) != 0 {
+        } else if !is_new && (pool & (1u64 << my_cpu)) != 0 {
             my_cpu
         } else {
             pool.trailing_zeros() as usize
@@ -187,30 +273,81 @@ fn pick_target_cpu(t: &Task, my_cpu: usize) -> (usize, bool) {
         IDLE_CPUS.fetch_and(!(1u64 << target), Ordering::AcqRel);
         return (target, true);
     }
-    if (aff & (1u64 << my_cpu)) != 0 {
-        (my_cpu, false)
-    } else if last < smp::MAX_CPUS && (aff & (1u64 << last)) != 0 {
-        (last, false)
-    } else {
-        (aff.trailing_zeros() as usize, false)
+    // All allowed CPUs are busy: pick the least-loaded RQ (preferring P-cores on ties).
+    let mut m = aff;
+    let mut best_cpu = aff.trailing_zeros() as usize;
+    let mut best_key = (u32::MAX, u8::MAX, u8::MAX);
+    while m != 0 {
+        let c = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let qlen = RQ_LEN[c].load(Ordering::Relaxed);
+        let is_e = if p_mask != 0 && (p_mask & (1u64 << c)) == 0 { 1u8 } else { 0u8 };
+        let tie = if is_new {
+            if c != my_cpu { 0u8 } else { 1u8 }
+        } else if prefer_local {
+            if c == my_cpu { 0u8 } else if c == last { 1u8 } else { 2u8 }
+        } else if c == last {
+            0u8
+        } else if c == my_cpu {
+            1u8
+        } else {
+            2u8
+        };
+        let key = (qlen, is_e, tie);
+        if key < best_key {
+            best_key = key;
+            best_cpu = c;
+            if key == (0, 0, 0) { break }
+        }
     }
+    (best_cpu, false)
 }
 
-/// Push `t` onto `RQS[target]` and update `RQ_NONEMPTY`. Returns new queue length.
+/// Compute and store `t.vruntime` normalized to `rq.min_vruntime`.
 #[inline]
-fn rq_push(target: usize, t: Arc<Task>) -> usize {
+fn place_on_rq(rq: &RunQueue, t: &Task, is_new: bool, is_wake: bool, now_ns: u64) -> u64 {
+    let vr = if is_new {
+        rq.min_vruntime
+    } else if is_wake {
+        let sleep_ns = now_ns.saturating_sub(t.last_sched_in.load(Ordering::Relaxed));
+        let base_lag = t.vlag.load(Ordering::Relaxed).max(0) as u64;
+        let credit = base_lag.saturating_add(sleep_ns / 2).min(SLICE_NS);
+        rq.min_vruntime.saturating_sub(credit)
+    } else {
+        let lag = t.vlag.load(Ordering::Relaxed);
+        if lag >= 0 {
+            rq.min_vruntime.saturating_sub(lag as u64)
+        } else {
+            rq.min_vruntime.saturating_add(lag.unsigned_abs())
+        }
+    };
+    t.vruntime.store(vr, Ordering::Relaxed);
+    vr
+}
+
+/// Push `t` onto `RQS[target]`, optionally normalizing `t.vruntime` to `target`'s
+/// local `min_vruntime`, and update `RQ_LEN` + `RQ_NONEMPTY`. Returns `(len, vr)`.
+#[inline]
+fn rq_push_placed(target: usize, t: Arc<Task>, is_new: bool, is_wake: bool, rebase: bool, now_ns: u64) -> (usize, u64) {
     let mut rq = RQS[target].0.lock();
+    let vr = if is_new || is_wake || rebase {
+        place_on_rq(&rq, &t, is_new, is_wake, now_ns)
+    } else {
+        t.vruntime.load(Ordering::Relaxed)
+    };
     rq.q.push_back(t);
     let len = rq.q.len();
+    RQ_LEN[target].store(len as u32, Ordering::Relaxed);
     if len == 1 {
         RQ_NONEMPTY.fetch_or(1u64 << target, Ordering::Release);
     }
-    len
+    (len, vr)
 }
 
-/// Pop best vruntime task allowed on `my_bit` from `rq`.
+/// Pop highest-priority allowed task on `my_bit` from `rq`:
+/// RT (`FIFO`/`RR`, highest `rt_prio`, FIFO tie-break) > `OTHER`/`BATCH` (min `vruntime`) > `IDLE`.
 #[inline]
-fn rq_pop_best(rq: &mut RunQueue, my_bit: u64) -> Option<Arc<Task>> {
+fn rq_pop_best(rq: &mut RunQueue, my_bit: u64, now_ns: u64) -> Option<Arc<Task>> {
     if rq.q.is_empty() { return None }
     if rq.q.len() == 1 {
         return if (rq.q[0].cpu_affinity.load(Ordering::Relaxed) & my_bit) != 0 {
@@ -220,11 +357,26 @@ fn rq_pop_best(rq: &mut RunQueue, my_bit: u64) -> Option<Arc<Task>> {
         };
     }
     let mut best_idx: Option<usize> = None;
+    let mut best_rank: u8 = 0;
     let mut best_vr = u64::MAX;
     for (i, t) in rq.q.iter().enumerate() {
         if (t.cpu_affinity.load(Ordering::Relaxed) & my_bit) == 0 { continue }
+        let rank = task_class_rank(t, now_ns);
         let vr = t.vruntime.load(Ordering::Relaxed);
-        if best_idx.is_none() || vr < best_vr {
+        let better = match best_idx {
+            None => true,
+            Some(_) => {
+                if rank != best_rank {
+                    rank > best_rank
+                } else if rank >= 3 {
+                    false // FIFO order for equal-priority RT tasks
+                } else {
+                    vr < best_vr
+                }
+            }
+        };
+        if better {
+            best_rank = rank;
             best_vr = vr;
             best_idx = Some(i);
         }
@@ -240,14 +392,30 @@ fn try_steal(my_cpu: usize) -> Option<Arc<Task>> {
     let my_bit = 1u64 << my_cpu;
     let mask = RQ_NONEMPTY.load(Ordering::Acquire) & !my_bit;
     if mask == 0 { return None }
+    let now_ns = crate::time::now();
     for step in 1..ncpus {
         let v = (my_cpu + step) % ncpus;
         if (mask & (1u64 << v)) == 0 { continue }
         if let Some(mut vrq) = RQS[v].0.try_lock() {
-            if let Some(t) = rq_pop_best(&mut vrq, my_bit) {
-                if vrq.q.is_empty() {
+            if let Some(t) = rq_pop_best(&mut vrq, my_bit, now_ns) {
+                let src_mv = vrq.min_vruntime;
+                let rem = vrq.q.len();
+                RQ_LEN[v].store(rem as u32, Ordering::Relaxed);
+                if rem == 0 {
                     RQ_NONEMPTY.fetch_and(!(1u64 << v), Ordering::Release);
                 }
+                let lag = (src_mv as i64)
+                    .saturating_sub(t.vruntime.load(Ordering::Relaxed) as i64)
+                    .clamp(-(SLICE_NS as i64), SLICE_NS as i64);
+                t.vlag.store(lag, Ordering::Relaxed);
+                drop(vrq);
+                let dst_mv = RQ_MIN_VR[my_cpu].load(Ordering::Relaxed);
+                let vr = if lag >= 0 {
+                    dst_mv.saturating_sub(lag as u64)
+                } else {
+                    dst_mv.saturating_add(lag.unsigned_abs())
+                };
+                t.vruntime.store(vr, Ordering::Relaxed);
                 return Some(t);
             }
         }
@@ -350,28 +518,41 @@ pub fn wake(t: &Arc<Task>) {
         let cur_is_idle = core::ptr::eq(cur, pc.idle as *const Task);
         let now = crate::time::now();
         let cur_vr = if cur_is_idle {
-            MIN_VRUNTIME.load(Ordering::Relaxed)
+            rq.min_vruntime
         } else {
+            let dt = now.saturating_sub(cur.last_sched_in.load(Ordering::Relaxed));
             cur.vruntime.load(Ordering::Relaxed)
-                .saturating_add(now.saturating_sub(cur.last_sched_in.load(Ordering::Relaxed)))
+                .saturating_add(scale_vruntime_delta(dt, cur.proc.nice.load(Ordering::Relaxed)))
         };
+        let sleep_ns = now.saturating_sub(t.last_sched_in.load(Ordering::Relaxed));
         let vr = if s == State::New {
-            cur_vr
+            cur_vr.max(rq.min_vruntime)
         } else {
-            let floor = MIN_VRUNTIME.load(Ordering::Relaxed).saturating_sub(SLICE_NS);
-            t.vruntime.load(Ordering::Relaxed).max(floor)
+            place_on_rq(&rq, t, false, true, now)
         };
         t.vruntime.store(vr, Ordering::Relaxed);
         t.set_state(State::Runnable);
         rq.q.push_back(t.clone());
         let qlen = rq.q.len();
+        RQ_LEN[0].store(qlen as u32, Ordering::Relaxed);
         let ran = now.saturating_sub(cur.last_sched_in.load(Ordering::Relaxed));
-        let wants = s == State::Sleeping && vr.saturating_add(WAKEUP_GRAN_NS) < cur_vr;
-        if cur_is_idle || (wants && ran >= MIN_RUN_NS) {
+        let t_rank = task_class_rank(t, now);
+        let cur_rank = if cur_is_idle { 0 } else { task_class_rank(cur, now) };
+        let higher_prio = t_rank > cur_rank
+            || (t_rank == 1 && cur_rank == 1 && t.proc.nice.load(Ordering::Relaxed) < cur.proc.nice.load(Ordering::Relaxed));
+        let lower_prio = t_rank < cur_rank;
+        let interactive_burst = s == State::Sleeping
+            && t_rank == 1
+            && cur_rank == 1
+            && t.sched_policy.load(Ordering::Relaxed) == SCHED_OTHER
+            && sleep_ns >= INTERACTIVE_SLEEP_NS
+            && vr < cur_vr;
+        let wants = !lower_prio && s == State::Sleeping && vr.saturating_add(WAKEUP_GRAN_NS) < cur_vr;
+        if cur_is_idle || higher_prio || interactive_burst || (wants && ran >= MIN_RUN_NS) {
             set_need_resched();
         } else if wants {
             crate::time::set_slice_end(now + (MIN_RUN_NS - ran));
-        } else if qlen == 1 {
+        } else if !lower_prio && qlen == 1 {
             crate::time::set_slice_end(now + SLICE_NS);
         }
         return;
@@ -412,33 +593,42 @@ pub fn wake(t: &Arc<Task>) {
     let cur_is_idle = core::ptr::eq(cur, pc.idle as *const Task);
     let now = crate::time::now();
     let cur_vr = if cur_is_idle {
-        MIN_VRUNTIME.load(Ordering::Relaxed)
+        RQ_MIN_VR[my_cpu].load(Ordering::Relaxed)
     } else {
+        let dt = now.saturating_sub(cur.last_sched_in.load(Ordering::Relaxed));
         cur.vruntime.load(Ordering::Relaxed)
-            .saturating_add(now.saturating_sub(cur.last_sched_in.load(Ordering::Relaxed)))
+            .saturating_add(scale_vruntime_delta(dt, cur.proc.nice.load(Ordering::Relaxed)))
     };
-    let vr = if s == State::New {
-        cur_vr
-    } else {
-        let floor = MIN_VRUNTIME.load(Ordering::Relaxed).saturating_sub(SLICE_NS);
-        t.vruntime.load(Ordering::Relaxed).max(floor)
-    };
-    t.vruntime.store(vr, Ordering::Relaxed);
 
-    let (target, was_idle) = pick_target_cpu(t, my_cpu);
-    let qlen = rq_push(target, t.clone());
+    let is_new = s == State::New;
+    let is_sleep = s == State::Sleeping;
+    let sleep_ns = now.saturating_sub(t.last_sched_in.load(Ordering::Relaxed));
+    let t_rank = task_class_rank(t, now);
+    let (target, was_idle) = pick_target_cpu(t, my_cpu, is_new, false);
+    let (qlen, vr) = rq_push_placed(target, t.clone(), is_new, is_sleep, true, now);
     if target != my_cpu {
-        if was_idle || qlen == 1 {
+        let already_resched = unsafe { (*smp::percpu_of(target)).need_resched.load(Ordering::Relaxed) };
+        if was_idle || qlen == 1 || t_rank >= 3 || (is_sleep && t_rank >= 1 && !already_resched) {
             kick_cpu(target);
         }
     } else {
         let ran = now.saturating_sub(cur.last_sched_in.load(Ordering::Relaxed));
-        let wants = s == State::Sleeping && vr.saturating_add(WAKEUP_GRAN_NS) < cur_vr;
-        if cur_is_idle || (wants && ran >= MIN_RUN_NS) {
+        let cur_rank = if cur_is_idle { 0 } else { task_class_rank(cur, now) };
+        let higher_prio = t_rank > cur_rank
+            || (t_rank == 1 && cur_rank == 1 && t.proc.nice.load(Ordering::Relaxed) < cur.proc.nice.load(Ordering::Relaxed));
+        let lower_prio = t_rank < cur_rank;
+        let interactive_burst = is_sleep
+            && t_rank == 1
+            && cur_rank == 1
+            && t.sched_policy.load(Ordering::Relaxed) == SCHED_OTHER
+            && sleep_ns >= INTERACTIVE_SLEEP_NS
+            && vr < cur_vr;
+        let wants = !lower_prio && is_sleep && vr.saturating_add(WAKEUP_GRAN_NS) < cur_vr;
+        if cur_is_idle || higher_prio || interactive_burst || (wants && ran >= MIN_RUN_NS) {
             set_need_resched();
         } else if wants {
             crate::time::set_slice_end(now + (MIN_RUN_NS - ran));
-        } else if qlen == 1 {
+        } else if !lower_prio && qlen == 1 {
             crate::time::set_slice_end(now + SLICE_NS);
         }
     }
@@ -460,6 +650,7 @@ extern "C" fn finish_switch() {
         if prev.state() == State::Runnable {
             let mut rq = RQS[0].0.lock();
             rq.q.push_back(prev);
+            RQ_LEN[0].store(rq.q.len() as u32, Ordering::Relaxed);
             drop(rq);
             if core::ptr::eq(pc.current as *const Task, pc.idle as *const Task) {
                 set_need_resched();
@@ -519,14 +710,10 @@ extern "C" fn finish_switch() {
         }
     };
     if requeue {
-        if from_wake {
-            let floor = MIN_VRUNTIME.load(Ordering::Relaxed).saturating_sub(SLICE_NS);
-            let vr = prev.vruntime.load(Ordering::Relaxed).max(floor);
-            prev.vruntime.store(vr, Ordering::Relaxed);
-        }
         let my_cpu = pc.cpu_id as usize;
-        let (target, _) = pick_target_cpu(&prev, my_cpu);
-        rq_push(target, prev);
+        let (target, _) = pick_target_cpu(&prev, my_cpu, false, !from_wake);
+        let rebase = from_wake || target != my_cpu;
+        rq_push_placed(target, prev, false, from_wake, rebase, crate::time::now());
         if target != my_cpu {
             kick_cpu(target);
         } else if core::ptr::eq(pc.current as *const Task, pc.idle as *const Task) {
@@ -566,11 +753,28 @@ pub fn schedule() {
     let mut prev_runnable = false;
     let mut prev_allowed = true;
     let mut prev_vr = u64::MAX;
+    let mut prev_dead = false;
     if !prev_is_idle {
+        let kt0 = prev.kenter_tsc.load(Ordering::Relaxed);
+        if kt0 != 0 {
+            let kdt = cpu::rdtsc().saturating_sub(kt0);
+            prev.stime_tsc.store(prev.stime_tsc.load(Ordering::Relaxed).wrapping_add(kdt), Ordering::Relaxed);
+            prev.kenter_tsc.store(0, Ordering::Relaxed);
+        }
         let last = prev.last_sched_in.load(Ordering::Relaxed);
         let dt = now_ns.saturating_sub(last);
         prev.utime_ns.fetch_add(dt, Ordering::Relaxed);
-        prev_vr = prev.vruntime.fetch_add(dt, Ordering::Relaxed).saturating_add(dt);
+        if prev.rt_prio.load(Ordering::Relaxed) > 0 {
+            let pstart = prev.rt_period_start.load(Ordering::Relaxed);
+            if pstart == 0 || now_ns.saturating_sub(pstart) >= RT_PERIOD_NS {
+                prev.rt_period_start.store(now_ns, Ordering::Relaxed);
+                prev.rt_runtime_ns.store(dt, Ordering::Relaxed);
+            } else {
+                prev.rt_runtime_ns.fetch_add(dt, Ordering::Relaxed);
+            }
+        }
+        let vdt = scale_vruntime_delta(dt, prev.proc.nice.load(Ordering::Relaxed));
+        prev_vr = prev.vruntime.fetch_add(vdt, Ordering::Relaxed).saturating_add(vdt);
         prev.last_sched_in.store(now_ns, Ordering::Relaxed);
         let (st, was_woken) = if is_smp {
             let mut raw = prev.sched_state.load(Ordering::Acquire);
@@ -593,64 +797,114 @@ pub fn schedule() {
         } else {
             (prev.state(), false)
         };
-        if (was_woken || st == State::Running) && st != State::Dead {
+        prev_dead = st == State::Dead;
+        if (was_woken || st == State::Running) && !prev_dead {
             prev_runnable = true;
             prev_allowed = !is_smp || (prev.cpu_affinity.load(Ordering::Relaxed) & my_bit) != 0;
         }
     }
 
     let mut rq = RQS[my_cpu].0.lock();
+    let prev_rank = if prev_is_idle { 0 } else { task_class_rank(prev, now_ns) };
     let picked = if prev_runnable && prev_allowed {
-        // Keep `prev` unless an allowed task in our local RQ has vruntime <= prev_vr.
+        // Keep `prev` unless an allowed task in our local RQ has strictly higher
+        // class/RT priority, equal `SCHED_RR` priority, or lower/equal `vruntime` in same CFS/IDLE tier.
+        let prev_is_fifo = prev_rank >= 3 && prev.sched_policy.load(Ordering::Relaxed) == SCHED_FIFO;
         let mut best_idx: Option<usize> = None;
+        let mut best_rank: u8 = prev_rank;
         let mut best_vr = prev_vr;
         for (i, t) in rq.q.iter().enumerate() {
             if is_smp && (t.cpu_affinity.load(Ordering::Relaxed) & my_bit) == 0 { continue }
+            let rank = task_class_rank(t, now_ns);
+            if rank < prev_rank { continue }
+            if rank == prev_rank && prev_is_fifo { continue }
             let vr = t.vruntime.load(Ordering::Relaxed);
-            if best_idx.is_none() {
-                if vr <= best_vr { best_vr = vr; best_idx = Some(i); }
-            } else if vr < best_vr {
-                best_vr = vr; best_idx = Some(i);
+            let beats = match best_idx {
+                None => {
+                    if rank > prev_rank { true }
+                    else if rank >= 3 { true } // SCHED_RR rotation
+                    else { vr <= best_vr }
+                }
+                Some(_) => {
+                    if rank != best_rank { rank > best_rank }
+                    else if rank >= 3 { false } // FIFO order among equal-priority RT
+                    else { vr < best_vr }
+                }
+            };
+            if beats {
+                best_rank = rank;
+                best_vr = vr;
+                best_idx = Some(i);
             }
         }
         best_idx.and_then(|i| rq.q.remove(i))
     } else if !is_smp {
-        if rq.q.len() <= 1 {
-            rq.q.pop_front()
-        } else {
-            let mut best_idx = 0;
-            let mut best_vr = rq.q[0].vruntime.load(Ordering::Relaxed);
-            for i in 1..rq.q.len() {
-                let vr = rq.q[i].vruntime.load(Ordering::Relaxed);
-                if vr < best_vr { best_vr = vr; best_idx = i; }
-            }
-            rq.q.remove(best_idx)
-        }
+        rq_pop_best(&mut rq, u64::MAX, now_ns)
     } else {
-        rq_pop_best(&mut rq, my_bit)
+        rq_pop_best(&mut rq, my_bit, now_ns)
     };
-    let more = !rq.q.is_empty();
+    let rem_len = rq.q.len();
+    let more = rem_len != 0;
+    RQ_LEN[my_cpu].store(rem_len as u32, Ordering::Relaxed);
     if is_smp && !more {
         RQ_NONEMPTY.fetch_and(!my_bit, Ordering::Release);
     }
+    let mut mv = u64::MAX;
     if let Some(ref n) = picked {
-        let mut mv = n.vruntime.load(Ordering::Relaxed);
-        if prev_runnable { mv = mv.min(prev_vr); }
-        for t in rq.q.iter() { mv = mv.min(t.vruntime.load(Ordering::Relaxed)); }
-        let old_mv = MIN_VRUNTIME.load(Ordering::Relaxed);
-        if mv > old_mv { MIN_VRUNTIME.store(mv, Ordering::Relaxed); }
+        if task_class_rank(n, now_ns) == 1 {
+            mv = mv.min(n.vruntime.load(Ordering::Relaxed));
+        }
+        if prev_runnable && prev_rank == 1 {
+            mv = mv.min(prev_vr);
+        }
+        for t in rq.q.iter() {
+            if task_class_rank(t, now_ns) == 1 {
+                mv = mv.min(t.vruntime.load(Ordering::Relaxed));
+            }
+        }
     } else if prev_runnable && prev_allowed {
-        let mut mv = prev_vr;
-        for t in rq.q.iter() { mv = mv.min(t.vruntime.load(Ordering::Relaxed)); }
-        let old_mv = MIN_VRUNTIME.load(Ordering::Relaxed);
-        if mv > old_mv { MIN_VRUNTIME.store(mv, Ordering::Relaxed); }
+        if prev_rank == 1 { mv = mv.min(prev_vr); }
+        for t in rq.q.iter() {
+            if task_class_rank(t, now_ns) == 1 {
+                mv = mv.min(t.vruntime.load(Ordering::Relaxed));
+            }
+        }
+    } else if !prev_is_idle && !prev_dead && prev_rank == 1 {
+        mv = prev_vr;
+    }
+    if mv != u64::MAX && mv > rq.min_vruntime {
+        rq.min_vruntime = mv;
+        RQ_MIN_VR[my_cpu].store(mv, Ordering::Relaxed);
+    }
+    if !prev_is_idle && !prev_dead {
+        let lag = (rq.min_vruntime as i64)
+            .saturating_sub(prev_vr as i64)
+            .clamp(-(SLICE_NS as i64), SLICE_NS as i64);
+        prev.vlag.store(lag, Ordering::Relaxed);
     }
     drop(rq);
 
+    // Hybrid ITMT misfit migration: if we're an E-core running `prev` solo while
+    // an allowed P-core is idle, yield `prev` so `finish_switch()` moves it to the P-core.
+    let misfit_e_to_p = is_smp
+        && prev_runnable
+        && prev_allowed
+        && picked.is_none()
+        && (smp::e_core_mask() & my_bit) != 0
+        && (IDLE_CPUS.load(Ordering::Acquire) & smp::p_core_mask() & prev.cpu_affinity.load(Ordering::Relaxed)) != 0;
+
     // Fast path: keep running `prev` without switching stacks or touching RQS.
-    if picked.is_none() && prev_runnable && prev_allowed {
+    if picked.is_none() && prev_runnable && prev_allowed && !misfit_e_to_p {
         prev.finish_wait();
-        crate::time::set_slice_end(if more { now_ns + SLICE_NS } else { u64::MAX });
+        if prev.in_kernel.load(Ordering::Relaxed) {
+            prev.kenter_tsc.store(cpu::rdtsc().max(1), Ordering::Relaxed);
+        }
+        if is_smp && (smp::e_core_mask() & my_bit) != 0
+            && (prev.cpu_affinity.load(Ordering::Relaxed) & smp::p_core_mask()) != 0
+        {
+            E_MIGRABLE.fetch_or(my_bit, Ordering::Release);
+        }
+        crate::time::set_slice_end(slice_deadline_for(prev, now_ns, more));
         if more && is_smp {
             let idle_peers = IDLE_CPUS.load(Ordering::Acquire) & !my_bit;
             if idle_peers != 0 {
@@ -666,7 +920,7 @@ pub fn schedule() {
 
     let next: Arc<Task> = match picked {
         Some(n) => n,
-        None => if is_smp {
+        None => if is_smp && !misfit_e_to_p {
             match try_steal(my_cpu) {
                 Some(n) => n,
                 None => unsafe { Arc::increment_strong_count(idle); Arc::from_raw(idle) },
@@ -677,13 +931,30 @@ pub fn schedule() {
     };
 
     let next_is_idle = core::ptr::eq(Arc::as_ptr(&next), idle);
-    crate::time::set_slice_end(if (more || prev_runnable) && !next_is_idle { now_ns + SLICE_NS } else { u64::MAX });
+    crate::time::set_slice_end(if next_is_idle {
+        u64::MAX
+    } else {
+        slice_deadline_for(&next, now_ns, more || prev_runnable)
+    });
 
     if core::ptr::eq(Arc::as_ptr(&next), prev_ptr) {
-        if !next_is_idle { next.finish_wait(); }
+        if !next_is_idle {
+            next.finish_wait();
+            if next.in_kernel.load(Ordering::Relaxed) {
+                next.kenter_tsc.store(cpu::rdtsc().max(1), Ordering::Relaxed);
+            }
+        }
         drop(next);
         cpu::irq_restore(irq);
         return;
+    }
+
+    if !prev_is_idle {
+        if prev_runnable {
+            prev.nivcsw.fetch_add(1, Ordering::Relaxed);
+        } else {
+            prev.nvcsw.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     // Mark `prev` Runnable so `finish_switch()` requeues it AFTER we switch
@@ -748,6 +1019,9 @@ pub fn schedule() {
             n.set_state(State::Running);
         }
         n.last_sched_in.store(now_ns, Ordering::Relaxed);
+        if n.in_kernel.load(Ordering::Relaxed) {
+            n.kenter_tsc.store(cpu::rdtsc().max(1), Ordering::Relaxed);
+        }
         crate::mm::vm::switch_mm_noirq(n.mm_ref());
         switch_bases_noirq(n);
         if !core::ptr::eq(pc.fpu_owner as *const Task, next_ptr) {
@@ -758,6 +1032,13 @@ pub fn schedule() {
         // On UP with a live sleeping `prev`, keep lazy-TLB loaded across idle
         // so `netperf -> idle -> netperf` avoids two serializing CR3 writes!
         crate::mm::vm::switch_to_kernel_mm();
+    }
+    if is_smp && (smp::e_core_mask() & my_bit) != 0 {
+        if !next_is_idle && (n.cpu_affinity.load(Ordering::Relaxed) & smp::p_core_mask()) != 0 {
+            E_MIGRABLE.fetch_or(my_bit, Ordering::Release);
+        } else {
+            E_MIGRABLE.fetch_and(!my_bit, Ordering::Release);
+        }
     }
 
     gdt::set_kernel_stack(n.kstack_top());
@@ -864,7 +1145,7 @@ pub fn idle_loop() -> ! {
             crate::time::acct_exit_idle();
             crate::time::watchdog_exit_idle();
             IDLE_CPUS.fetch_and(!my_bit, Ordering::AcqRel);
-            rq_push(my_cpu, stolen);
+            rq_push_placed(my_cpu, stolen, false, false, false, crate::time::now());
             cpu::irq_enable();
             schedule();
             continue;
@@ -874,6 +1155,21 @@ pub fn idle_loop() -> ! {
         crate::time::acct_enter_idle();
         crate::time::watchdog_enter_idle();
         IDLE_CPUS.fetch_or(my_bit, Ordering::SeqCst);
+
+        // Hybrid ITMT asymmetric packing: an idle P-core pulls a running
+        // P-core-allowed task off a busy E-core so tail jobs never stall on E-cores.
+        if (smp::p_core_mask() & my_bit) != 0 {
+            let mut m = E_MIGRABLE.load(Ordering::Acquire);
+            while m != 0 {
+                let e = m.trailing_zeros() as usize;
+                let ebit = 1u64 << e;
+                m &= m - 1;
+                if (E_MIGRABLE.fetch_and(!ebit, Ordering::AcqRel) & ebit) != 0 {
+                    kick_cpu(e);
+                    break;
+                }
+            }
+        }
 
         let mut woke = false;
         if smp::has_mwait() {

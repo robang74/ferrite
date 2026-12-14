@@ -136,6 +136,7 @@ struct RunState {
     period_acc: usize,
     inflight: VecDeque<InFlight>,
     logged_err_cc: bool,
+    cap_dbg_left: u8,
 }
 
 impl RunState {
@@ -157,6 +158,7 @@ impl RunState {
             period_acc: 0,
             inflight: VecDeque::new(),
             logged_err_cc: false,
+            cap_dbg_left: 0,
         }
     }
 
@@ -181,6 +183,7 @@ struct UsbAudioStream {
 
 static ACTIVE_STREAMS: SpinLock<Vec<Arc<UsbAudioStream>>> = SpinLock::new(Vec::new());
 static PROBED_SLOTS: SpinLock<Vec<u8>> = SpinLock::new(Vec::new());
+static BLUE_YETI_RESET_DONE: AtomicBool = AtomicBool::new(false);
 
 fn ep_to_dci(ep_addr: u8) -> u8 {
     let num = ep_addr & 0x0f;
@@ -401,6 +404,13 @@ impl UsbAudioStream {
                 return;
             }
             dci_to_ring = r.dci;
+            if self.cfg.is_capture && r.cap_dbg_left > 0 {
+                r.cap_dbg_left -= 1;
+                crate::println!(
+                    "usb-audio: cap ev slot={} dci={} trb={:#x} cc={} res={} inflight={}",
+                    self.cfg.slot, dci_to_ring, trb_pa, cc, residual, r.inflight.len()
+                );
+            }
             // Ring Underrun (25) / Ring Overrun (26) deliver trb_pa == 0 without consuming a TRB.
             if trb_pa == 0 {
                 if r.inflight.is_empty() && (cc == CC_RING_OVERRUN || cc == CC_RING_UNDERRUN) {
@@ -607,6 +617,7 @@ impl Backend for UsbAudioStream {
             r.bres_acc = 0;
             r.ioc_ctr = 0;
             r.logged_err_cc = false;
+            r.cap_dbg_left = if self.cfg.is_capture { 8 } else { 0 };
             (alt, rate, prev)
         };
         self.hw_ptr_frames.store(0, Ordering::Release);
@@ -631,6 +642,13 @@ impl Backend for UsbAudioStream {
 
         self.set_sample_rate(&alt, rate);
         self.unmute_units();
+        if self.cfg.is_capture {
+            crate::println!(
+                "usb-audio: cap prepare slot={} if={} alt={} ep={:#x} dci={} mps={:#x} int={} spd={} rate={}",
+                self.cfg.slot, self.cfg.stream_iface, alt.alt, alt.ep_addr, dci,
+                alt.raw_max_pkt, alt.interval, self.cfg.speed, rate
+            );
+        }
 
         let ep_type = if self.cfg.is_capture { EP_ISOCH_IN } else { EP_ISOCH_OUT };
         if !self.cfg.xhci.configure_endpoint(
@@ -1378,6 +1396,42 @@ pub fn probe_device(dev: &UsbDeviceInfo) {
         "usb-audio: card {} [{}] {:04x}:{:04x} \"{}\" ({}, {} pb, {} cap)",
         card_no, card_id, dev.vid, dev.pid, dev.name, uac_ver, playbacks.len(), captures.len()
     );
+
+    // Logitech Blue Yeti Classic (`046d:0ab7`, fw 0.20, Realtek/Blue XU 0x19) often
+    // retains a wedged capture DSP state across warm reboots/kexec where Isoch IN
+    // never delivers audio until the MCU is cold-restarted. Issue its volatile ROM
+    // reset command once per boot after `usb_worker` finishes registering the port
+    // so hotplug cleanly re-enumerates the microphone in a fresh capture-ready state.
+    if dev.vid == 0x046d
+        && dev.pid == 0x0ab7
+        && passthrough.iter().any(|&(id, _)| id == 0x19)
+        && !BLUE_YETI_RESET_DONE.swap(true, Ordering::AcqRel)
+    {
+        let xhci = dev.xhci.clone();
+        let slot = dev.slot;
+        let deadline = crate::time::now().saturating_add(500_000_000);
+        crate::time::add_timer(
+            deadline,
+            alloc::boxed::Box::new(move || {
+                crate::task::kthread::enqueue(move || {
+                    let still_yeti = ACTIVE_STREAMS.lock().iter().any(|s| {
+                        s.cfg.slot == slot
+                            && s.cfg.vid == 0x046d
+                            && s.cfg.pid == 0x0ab7
+                            && !s.disconnected.load(Ordering::Acquire)
+                    });
+                    if !still_yeti { return; }
+                    crate::println!(
+                        "usb-audio: issuing Blue Yeti (046d:0ab7) MCU soft-reset on slot {} for clean capture",
+                        slot
+                    );
+                    let setup = [0x21, 0x01, 0x00, 0x0a, 0x00, 0x19, 8, 0];
+                    let mut payload = [0x00u8, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+                    let _ = xhci.control_xfer(slot, setup, false, &mut payload);
+                });
+            }),
+        );
+    }
 }
 
 /// Probe any USB devices already enumerated before `sound::init()`.

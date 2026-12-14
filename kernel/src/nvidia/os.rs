@@ -247,8 +247,10 @@ pub unsafe extern "C" fn os_get_system_time(sec: *mut u32, usec: *mut u32) -> Nv
 fn spin_ns(ns: u64) { let end = crate::time::now() + ns; while crate::time::now() < end { cpu::pause(); } }
 #[unsafe(no_mangle)]
 pub extern "C" fn os_delay(ms: u32) -> NvStatus {
-    // sleep when a real task can block, else spin
-    if may_sleep() { let _ = crate::task::wait::sleep_until(crate::time::now() + ms as u64 * 1_000_000); } else { spin_ns(ms as u64 * 1_000_000); }
+    // Uninterruptible sleep when a real task can block so pending user signals never
+    // cut GPU/GSP/I2C/DDC hardware delays to 0 ns.
+    let end = crate::time::now().saturating_add(ms as u64 * 1_000_000);
+    if may_sleep() { crate::task::wait::sleep_until_uninterruptible(end); } else { spin_ns(ms as u64 * 1_000_000); }
     NV_OK
 }
 #[unsafe(no_mangle)] pub extern "C" fn os_delay_us(us: u32) -> NvStatus { spin_ns(us as u64 * 1000); NV_OK }

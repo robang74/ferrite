@@ -51,12 +51,19 @@ impl WaitQueue {
     #[cold]
     #[inline(never)]
     fn notify_watchers_slow(&self) {
-        let mut live: Vec<(Arc<crate::syscall::poll::Epoll>, i32)> = Vec::new();
+        let mut live_stack: [Option<(Arc<crate::syscall::poll::Epoll>, i32)>; 4] = [const { None }; 4];
+        let mut nlive = 0usize;
+        let mut live_heap: Vec<(Arc<crate::syscall::poll::Epoll>, i32)> = Vec::new();
         {
             let mut w = self.watchers.lock();
             w.retain(|(e, fd)| {
                 if let Some(ep) = e.upgrade() {
-                    live.push((ep, *fd));
+                    if nlive < live_stack.len() {
+                        live_stack[nlive] = Some((ep, *fd));
+                        nlive += 1;
+                    } else {
+                        live_heap.push((ep, *fd));
+                    }
                     true
                 } else {
                     false
@@ -64,16 +71,26 @@ impl WaitQueue {
             });
             if w.is_empty() { self.has_watchers.store(false, Ordering::Release); }
         }
-        for (ep, fd) in live {
+        for slot in &mut live_stack[..nlive] {
+            if let Some((ep, fd)) = slot.take() {
+                ep.notify_ready(fd);
+            }
+        }
+        for (ep, fd) in live_heap {
             ep.notify_ready(fd);
         }
     }
     pub fn add(&self, t: &Arc<Task>) {
-        let mut q = self.q.lock();
-        if !q.iter().any(|x| Arc::ptr_eq(x, t)) {
-            q.push_back(t.clone());
-            self.waiters.store(q.len() as u32, Ordering::Release);
+        {
+            let mut q = self.q.lock();
+            if !q.iter().any(|x| Arc::ptr_eq(x, t)) {
+                q.push_back(t.clone());
+                self.waiters.store(q.len() as u32, Ordering::Release);
+            }
         }
+        // Full store-load barrier so a subsequent lock-free `cond()` load on x86-64 TSO
+        // cannot reorder ahead of `self.waiters.store(...)` while a waker reads `waiters == 0`.
+        core::sync::atomic::fence(Ordering::SeqCst);
     }
     pub fn remove(&self, t: &Arc<Task>) {
         if self.waiters.load(Ordering::Acquire) == 0 { return }
@@ -215,4 +232,13 @@ pub fn sleep_until(deadline: u64) -> KResult<()> {
         Ok(()) | Err(ETIMEDOUT) => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Uninterruptible sleep until `deadline` (ns). Hardware/driver delays (NVIDIA RM/NVKMS,
+/// I2C/DDC, USB) must use this so pending user signals never cut a hardware delay to 0 ns.
+pub fn sleep_until_uninterruptible(deadline: u64) {
+    static NOBODY: WaitQueue = WaitQueue::new();
+    let _ = wait_uninterruptible_until(&[&NOBODY], deadline, || {
+        if crate::time::now() >= deadline { Some(()) } else { None }
+    });
 }

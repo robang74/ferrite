@@ -138,6 +138,7 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
         }
     }
     flush_all();
+    mm.shootdown_others(old, old + old_len);
     mm.munmap(old, old_len)?;
     Ok(na as i64)
 }

@@ -1,6 +1,7 @@
 //! USB Core: enumeration, descriptor parsing, `/sys/bus/usb/devices/*` & `/dev/bus/usb/*` (for `lsusb`).
 pub mod hid;
 pub mod hid_parse;
+pub mod hub;
 pub mod msc;
 pub mod uvc;
 pub mod xhci;
@@ -93,6 +94,32 @@ fn put_sysfs(dir: &Arc<dyn Inode>, name: &[u8], data: &[u8]) {
     }
 }
 
+fn remove_tmpfs_entry(dir: &Arc<dyn Inode>, name: &[u8]) {
+    if let Some(t) = dir.as_any().downcast_ref::<crate::fs::tmpfs::TmpDir>() {
+        t.remove_entry(name);
+    } else {
+        let _ = dir.unlink(name, false);
+        let _ = dir.unlink(name, true);
+    }
+}
+
+fn unregister_sysfs_device(
+    sysfs_pair: &Option<(Arc<dyn Inode>, Arc<dyn Inode>)>,
+    sys_name: &str,
+    busnum: u8,
+    devnum: u8,
+) {
+    if let Some((rdir, bdir)) = sysfs_pair {
+        remove_tmpfs_entry(bdir, sys_name.as_bytes());
+        remove_tmpfs_entry(rdir, sys_name.as_bytes());
+    }
+    if devnum > 1 {
+        USB_NODES.lock().retain(|n| !(n.busnum == busnum && n.devnum == devnum));
+        let dev_path = format!("bus/usb/{:03}/{:03}", busnum, devnum);
+        let _ = fs::dev::unlink(dev_path.as_bytes());
+    }
+}
+
 fn register_sysfs_device(
     real_devs_dir: &Arc<dyn Inode>,
     bus_devs_dir: &Arc<dyn Inode>,
@@ -108,6 +135,9 @@ fn register_sysfs_device(
     raw_descriptors: Vec<u8>,
 ) {
     let minor = (busnum as u64 - 1) * 128 + (devnum as u64 - 1);
+    // Clean any stale sysfs directory/symlink left over from a prior attach on the same port.
+    remove_tmpfs_entry(bus_devs_dir, sys_name.as_bytes());
+    remove_tmpfs_entry(real_devs_dir, sys_name.as_bytes());
     if let Ok(d) = real_devs_dir.create(sys_name.as_bytes(), S_IFDIR | 0o755, 0) {
         let uevent = format!(
             "MAJOR=189\nMINOR={}\nDEVNAME=bus/usb/{:03}/{:03}\nDEVTYPE=usb_device\nDRIVER=usb\nPRODUCT={:x}/{:x}/100\nTYPE={}/0/0\nBUSNUM={:03}\nDEVNUM={:03}\n",
@@ -139,8 +169,13 @@ fn register_sysfs_device(
         raw_descriptors,
         ino: fs::alloc_ino(),
     });
-    USB_NODES.lock().push(node);
+    {
+        let mut nodes = USB_NODES.lock();
+        nodes.retain(|n| !(n.busnum == busnum && n.devnum == devnum));
+        nodes.push(node);
+    }
     let dev_path = format!("bus/usb/{:03}/{:03}", busnum, devnum);
+    let _ = fs::dev::unlink(dev_path.as_bytes());
     let _ = fs::dev::mknod(
         dev_path.as_bytes(),
         S_IFCHR | 0o664,
@@ -195,7 +230,22 @@ fn make_root_hub_descriptors() -> Vec<u8> {
     out
 }
 
-fn enumerate_device(
+fn alloc_devnum(next_devnum: &mut u8) -> u8 {
+    let nodes = USB_NODES.lock();
+    let mut cand = (*next_devnum).clamp(2, 127);
+    for _ in 0..126 {
+        if !nodes.iter().any(|n| n.busnum == 1 && n.devnum == cand) {
+            *next_devnum = if cand >= 127 { 2 } else { cand + 1 };
+            return cand;
+        }
+        cand = if cand >= 127 { 2 } else { cand + 1 };
+    }
+    let fallback = (*next_devnum).clamp(2, 127);
+    *next_devnum = if fallback >= 127 { 2 } else { fallback + 1 };
+    fallback
+}
+
+pub(super) fn enumerate_device(
     ctrl: &Arc<Xhci>,
     sysfs_dirs: &KResult<(Arc<dyn Inode>, Arc<dyn Inode>)>,
     root_port: u8,
@@ -206,7 +256,7 @@ fn enumerate_device(
     parent_port: u8,
     sys_name: String,
     next_devnum: &mut u8,
-) -> Option<u8> {
+) -> Option<(u8, u8)> {
     let slot = ctrl.enable_slot()?;
     if !ctrl.address_device_ex(slot, root_port, route_string, speed, parent_hub_slot, parent_port) {
         ctrl.disable_slot(slot);
@@ -216,7 +266,12 @@ fn enumerate_device(
     // Read first 8 bytes of device descriptor to check bMaxPacketSize0 (for FS devices with mps < 64)
     let mut dev_desc = [0u8; 18];
     let get_dev8 = [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 8, 0];
-    if let Err(cc) = ctrl.control_xfer(slot, get_dev8, true, &mut dev_desc[..8]) {
+    let mut dev8_res = ctrl.control_xfer(slot, get_dev8, true, &mut dev_desc[..8]);
+    if dev8_res.is_err() {
+        ctrl.sleep_ms(25);
+        dev8_res = ctrl.control_xfer(slot, get_dev8, true, &mut dev_desc[..8]);
+    }
+    if let Err(cc) = dev8_res {
         crate::println!("usb {}: GET_DEV_DESC(8) failed (slot={}, speed={}, cc={})", sys_name, slot, speed, cc);
         ctrl.disable_slot(slot);
         return None;
@@ -240,20 +295,34 @@ fn enumerate_device(
     // Read 9-byte config header, then full config descriptor
     let mut cfg_hdr = [0u8; 9];
     let get_cfg9 = [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 9, 0];
-    if ctrl.control_xfer(slot, get_cfg9, true, &mut cfg_hdr).is_err() { ctrl.disable_slot(slot); return None }
+    if let Err(cc) = ctrl.control_xfer(slot, get_cfg9, true, &mut cfg_hdr) {
+        crate::println!("usb {}: GET_CFG_DESC(9) failed (slot={}, cc={})", sys_name, slot, cc);
+        ctrl.disable_slot(slot);
+        return None;
+    }
     let total_len = (u16::from_le_bytes([cfg_hdr[2], cfg_hdr[3]]) as usize).clamp(9, 4096);
     let mut cfg_buf = vec![0u8; total_len];
     let get_cfg_all = [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, total_len as u8, (total_len >> 8) as u8];
-    let Ok(cfg_got) = ctrl.control_xfer(slot, get_cfg_all, true, &mut cfg_buf) else { ctrl.disable_slot(slot); return None };
+    let cfg_got = match ctrl.control_xfer(slot, get_cfg_all, true, &mut cfg_buf) {
+        Ok(n) => n,
+        Err(cc) => {
+            crate::println!("usb {}: GET_CFG_DESC({}) failed (slot={}, cc={})", sys_name, total_len, slot, cc);
+            ctrl.disable_slot(slot);
+            return None;
+        }
+    };
     cfg_buf.truncate(cfg_got);
     let cfg_val = cfg_buf.get(5).copied().unwrap_or(1);
 
     // SET_CONFIGURATION
     let set_cfg = [0x00, 0x09, cfg_val, 0x00, 0x00, 0x00, 0x00, 0x00];
-    let _ = ctrl.control_xfer(slot, set_cfg, false, &mut []);
+    if let Err(cc) = ctrl.control_xfer(slot, set_cfg, false, &mut []) {
+        crate::println!("usb {}: SET_CONFIGURATION({}) failed (slot={}, cc={})", sys_name, cfg_val, slot, cc);
+        ctrl.disable_slot(slot);
+        return None;
+    }
 
-    let devnum = *next_devnum;
-    *next_devnum = next_devnum.saturating_add(1);
+    let devnum = alloc_devnum(next_devnum);
     let display_name = if !prod.is_empty() {
         if !mfg.is_empty() && !prod.starts_with(&mfg) { format!("{} {}", mfg, prod) } else { prod.clone() }
     } else {
@@ -287,69 +356,13 @@ fn enumerate_device(
         );
     }
 
-    // External USB Hub (class 0x09): configure hub context and recursively enumerate downstream ports!
+    // External USB Hub (class 0x09): delegate downstream enumeration & Interrupt IN hotplug to usb::hub
     if dev_class == 0x09 && depth < 4 {
-        let mut hub_desc = [0u8; 16];
-        let desc_type: u8 = if speed >= 4 { 0x2A } else { 0x29 }; // SS Hub vs USB2 Hub
-        let get_hub = [0xA0, 0x06, 0x00, desc_type, 0x00, 0x00, 16, 0x00];
-        if ctrl.control_xfer(slot, get_hub, true, &mut hub_desc).is_ok() && hub_desc[2] > 0 {
-            let nports = hub_desc[2].min(15);
-            let pwr_ms = ((hub_desc[5] as u64) * 2).clamp(20, 200);
-            if speed >= 4 {
-                let set_depth = [0x20, 0x0C, depth, 0x00, 0x00, 0x00, 0x00, 0x00]; // SET_HUB_DEPTH
-                let _ = ctrl.control_xfer(slot, set_depth, false, &mut []);
-            }
-            if ctrl.configure_hub(slot, nports, speed) {
-                for hp in 1..=nports {
-                    let pwr = [0x23, 0x03, 8, 0, hp, 0, 0, 0]; // SET_FEATURE(PORT_POWER)
-                    let _ = ctrl.control_xfer(slot, pwr, false, &mut []);
-                }
-                // Wait power-on-to-power-good plus USB 2.0 connect-debounce (150 ms)
-                // so slow-booting USB DACs/peripherals behind hubs finish pulling up D+.
-                ctrl.sleep_ms(pwr_ms + 150);
-                for hp in 1..=nports {
-                    let mut st = [0u8; 4];
-                    let get_st = [0xA3, 0x00, 0, 0, hp, 0, 4, 0]; // GET_PORT_STATUS
-                    if ctrl.control_xfer(slot, get_st, true, &mut st).is_err() { continue }
-                    let status = u16::from_le_bytes([st[0], st[1]]);
-                    if status & 1 == 0 { continue } // PORT_CONNECTION == 0
-                    // Reset downstream port (USB2 needs PORT_RESET; USB3 may already be enabled)
-                    if status & 2 == 0 {
-                        let rst = [0x23, 0x03, 4, 0, hp, 0, 0, 0]; // SET_FEATURE(PORT_RESET)
-                        let _ = ctrl.control_xfer(slot, rst, false, &mut []);
-                        ctrl.sleep_ms(50);
-                        let clr = [0x23, 0x01, 20, 0, hp, 0, 0, 0]; // CLEAR_FEATURE(C_PORT_RESET)
-                        let _ = ctrl.control_xfer(slot, clr, false, &mut []);
-                        if ctrl.control_xfer(slot, get_st, true, &mut st).is_err() { continue }
-                    }
-                    let status2 = u16::from_le_bytes([st[0], st[1]]);
-                    if status2 & 2 == 0 { continue } // PORT_ENABLE == 0
-                    let child_speed = if speed >= 4 {
-                        4 // SuperSpeed
-                    } else if status2 & (1 << 9) != 0 {
-                        2 // Low-Speed
-                    } else if status2 & (1 << 10) != 0 {
-                        3 // High-Speed
-                    } else {
-                        1 // Full-Speed
-                    };
-                    let child_route = route_string | ((hp as u32 & 0xf) << (depth * 4));
-                    // xHCI 1.2 §6.2.2: TT Hub Slot/Port for a LS/FS downstream device MUST be
-                    // the nearest upstream High-Speed hub (including nested HS hubs like 1-8 -> 1-8.2).
-                    let (tt_slot, tt_port) = if speed == 3 {
-                        (slot, hp)
-                    } else {
-                        (parent_hub_slot, parent_port)
-                    };
-                    let child_name = format!("{}.{}", sys_name, hp);
-                    enumerate_device(
-                        ctrl, sysfs_dirs, root_port, child_route, depth + 1,
-                        child_speed, tt_slot, tt_port, child_name, next_devnum,
-                    );
-                }
-            }
-        }
-        return Some(slot);
+        hub::attach(
+            ctrl, sysfs_dirs, slot, root_port, route_string, depth, speed,
+            parent_hub_slot, parent_port, &sys_name, &cfg_buf, next_devnum,
+        );
+        return Some((slot, devnum));
     }
 
     // Walk interfaces & endpoints in config descriptor to bind class drivers (HID & MSC)
@@ -407,14 +420,14 @@ fn enumerate_device(
     // Bind USB Audio (UAC1/UAC2) and USB Video (UVC/V4L2) class drivers dynamically
     crate::sound::usb_audio::probe_device(&dev_info);
     uvc::probe_device(&dev_info);
-    Some(slot)
+    Some((slot, devnum))
 }
 
 struct UsbHostState {
     ctrl: Arc<Xhci>,
     sysfs_dirs: Option<(Arc<dyn Inode>, Arc<dyn Inode>)>,
     next_devnum: u8,
-    root_slots: alloc::collections::BTreeMap<u8, (u8, String)>,
+    root_slots: alloc::collections::BTreeMap<u8, (u8, String, u8)>, // port -> (slot, sys_name, devnum)
 }
 
 static USB_HOST: SpinLock<Option<UsbHostState>> = SpinLock::new(None);
@@ -424,6 +437,26 @@ static USB_PORT_WQ: crate::task::wait::WaitQueue = crate::task::wait::WaitQueue:
 
 pub fn worker_ready() -> bool {
     USB_WORKER_READY.load(core::sync::atomic::Ordering::Acquire)
+}
+
+pub(super) fn wake_worker() {
+    USB_PORT_WQ.wake_all();
+}
+
+pub(super) fn host_context() -> Option<(Arc<Xhci>, Option<(Arc<dyn Inode>, Arc<dyn Inode>)>)> {
+    let g = USB_HOST.lock();
+    let st = g.as_ref()?;
+    Some((st.ctrl.clone(), st.sysfs_dirs.clone()))
+}
+
+pub(super) fn peek_next_devnum() -> Option<u8> {
+    USB_HOST.lock().as_ref().map(|st| st.next_devnum)
+}
+
+pub(super) fn store_next_devnum(next: u8) {
+    if let Some(st) = USB_HOST.lock().as_mut() {
+        st.next_devnum = next;
+    }
 }
 
 /// Queue a hotplug port-change event onto USB's own dedicated `usb_worker` thread
@@ -436,13 +469,29 @@ pub fn enqueue_port_change(port: u8) {
     USB_PORT_WQ.wake_all();
 }
 
-/// Deferred hotplug handler invoked on `kworker` from xHCI Port Status Change Event TRBs.
+/// Recursively tear down a USB slot (and any downstream children if it was an external hub),
+/// unregistering class drivers, xHCI slot resources, and sysfs/devfs entries.
+pub(super) fn teardown_slot(
+    ctrl: &Arc<Xhci>,
+    sysfs_pair: &Option<(Arc<dyn Inode>, Arc<dyn Inode>)>,
+    slot: u8,
+    sys_name: &str,
+    devnum: u8,
+) {
+    for (cslot, cname, cdevnum) in hub::take_children(slot) {
+        teardown_slot(ctrl, sysfs_pair, cslot, &cname, cdevnum);
+    }
+    USB_DEVS.lock().retain(|d| d.slot != slot);
+    crate::sound::usb_audio::disconnect(slot);
+    uvc::disconnect(slot);
+    hid::disconnect(slot);
+    ctrl.disable_slot(slot);
+    unregister_sysfs_device(sysfs_pair, sys_name, 1, devnum);
+}
+
+/// Deferred root-port hotplug handler invoked on `usb_worker`.
 pub fn handle_port_change(port: u8) {
-    let (ctrl, sysfs_pair) = {
-        let g = USB_HOST.lock();
-        let Some(st) = g.as_ref() else { return };
-        (st.ctrl.clone(), st.sysfs_dirs.clone())
-    };
+    let Some((ctrl, sysfs_pair)) = host_context() else { return };
     let status = ctrl.port_status(port);
     let csc = (status & (1 << 17)) != 0;
     let ped = (status & 2) != 0;
@@ -454,53 +503,84 @@ pub fn handle_port_change(port: u8) {
     // (or PED dropped) before usb_worker ran.
     if !connected || (already && (csc || !ped)) {
         let removed = USB_HOST.lock().as_mut().and_then(|st| st.root_slots.remove(&port));
-        if let Some((slot, sys_name)) = removed {
-            USB_DEVS.lock().retain(|d| d.slot != slot);
-            crate::sound::usb_audio::disconnect(slot);
-            uvc::disconnect(slot);
-            ctrl.disable_slot(slot);
-            if let Some((rdir, bdir)) = &sysfs_pair {
-                let _ = bdir.unlink(sys_name.as_bytes(), false);
-                let _ = rdir.unlink(sys_name.as_bytes(), true);
-            }
+        if let Some((slot, sys_name, devnum)) = removed {
+            teardown_slot(&ctrl, &sysfs_pair, slot, &sys_name, devnum);
             crate::println!("usb: hotplug disconnect port {} (slot {}, {})", port, slot, sys_name);
         }
-        if !connected {
+        // Re-read PORTSC AFTER teardown (never rely on the stale pre-teardown `connected` flag!)
+        // and clear any change bits that arrived during teardown so xHCI stays armed.
+        ctrl.clear_port_change_bits(port);
+        if (ctrl.port_status(port) & 1) == 0 {
             return;
         }
     } else if already {
         return;
     }
 
-    // USB 2.0 T_ATTDB connect-debounce: physical plug-in fires Port Status Change on
-    // first electrical contact before the device stabilizes and pulls up D+/D-.
-    ctrl.sleep_ms(150);
-    ctrl.clear_port_change_bits(port);
-    if (ctrl.port_status(port) & 1) == 0 { return; }
-
-    let speed = ctrl.probe_and_reset_port(port).or_else(|| {
-        ctrl.sleep_ms(150);
-        ctrl.clear_port_change_bits(port);
-        ctrl.probe_and_reset_port(port)
-    });
-    if let Some(speed) = speed {
-        let sys_name = format!("1-{}", port);
-        let mut devnum = {
-            let mut g = USB_HOST.lock();
-            let Some(st) = g.as_mut() else { return };
-            let n = st.next_devnum;
-            st.next_devnum = st.next_devnum.saturating_add(1);
-            n
-        };
-        let sys_res = sysfs_pair.ok_or(ENOENT);
-        if let Some(slot) = enumerate_device(&ctrl, &sys_res, port, 0, 0, speed, 0, 0, sys_name.clone(), &mut devnum) {
-            if let Some(st) = USB_HOST.lock().as_mut() {
-                st.next_devnum = st.next_devnum.max(devnum);
-                st.root_slots.insert(port, (slot, sys_name));
-            }
-            crate::println!("usb: hotplug attach port {} (slot {})", port, slot);
+    // USB 2.0 T_ATTDB connect-debounce: wait until CCS stays stably high for 150 ms
+    // (handles slow VBUS ramp, contact bounce, and MCU reboot on devices like Blue Yeti).
+    let mut stable_ms = 0u64;
+    let mut elapsed_ms = 0u64;
+    while stable_ms < 150 && elapsed_ms < 450 {
+        ctrl.sleep_ms(50);
+        elapsed_ms += 50;
+        if (ctrl.port_status(port) & 1) != 0 {
+            stable_ms += 50;
+        } else {
+            stable_ms = 0;
         }
     }
+    ctrl.clear_port_change_bits(port);
+    if (ctrl.port_status(port) & 1) == 0 {
+        return;
+    }
+
+    // Retry reset + full enumeration up to 3 times with increasing settle delays.
+    // USB 2.0 audio MCUs (e.g. Blue Yeti 046d:0ab7) often NACK or fail the first SET_ADDRESS
+    // right after physical plug-in or MCU soft-reset.
+    for attempt in 0..3u8 {
+        if attempt > 0 {
+            ctrl.sleep_ms(200 * attempt as u64);
+            ctrl.clear_port_change_bits(port);
+            if (ctrl.port_status(port) & 1) == 0 {
+                return;
+            }
+        }
+        let st_now = ctrl.port_status(port);
+        let cur_spd = ((st_now >> 10) & 0xf) as u8;
+        let force_reset = attempt > 0 || (cur_spd != 0 && cur_spd < 4);
+        let Some(speed) = ctrl.reset_port(port, force_reset) else {
+            crate::println!(
+                "usb: hotplug port {} reset failed (attempt {}/3, portsc={:#x})",
+                port, attempt + 1, ctrl.port_status(port)
+            );
+            continue;
+        };
+        let sys_name = format!("1-{}", port);
+        let Some(mut next_devnum) = peek_next_devnum() else { return };
+        let sys_res = sysfs_pair.clone().ok_or(ENOENT);
+        if let Some((slot, devnum)) = enumerate_device(
+            &ctrl, &sys_res, port, 0, 0, speed, 0, 0, sys_name.clone(), &mut next_devnum,
+        ) {
+            if let Some(st) = USB_HOST.lock().as_mut() {
+                st.next_devnum = next_devnum;
+                st.root_slots.insert(port, (slot, sys_name, devnum));
+            }
+            ctrl.clear_port_change_bits(port);
+            crate::println!("usb: hotplug attach port {} (slot {}, dev {})", port, slot, devnum);
+            return;
+        }
+        crate::println!(
+            "usb: hotplug port {} enumerate failed (attempt {}/3)",
+            port, attempt + 1
+        );
+    }
+
+    ctrl.clear_port_change_bits(port);
+    crate::println!(
+        "usb: hotplug port {} attach failed after 3 attempts (portsc={:#x})",
+        port, ctrl.port_status(port)
+    );
 }
 
 pub fn init() {
@@ -544,8 +624,8 @@ pub fn init() {
         for port in 1..=ctrl.max_ports {
             let Some(speed) = ctrl.probe_and_reset_port(port) else { continue };
             let sys_name = format!("1-{}", port);
-            if let Some(slot) = enumerate_device(&ctrl, &sysfs_dirs, port, 0, 0, speed, 0, 0, sys_name.clone(), &mut next_devnum) {
-                root_slots.insert(port, (slot, sys_name));
+            if let Some((slot, devnum)) = enumerate_device(&ctrl, &sysfs_dirs, port, 0, 0, speed, 0, 0, sys_name.clone(), &mut next_devnum) {
+                root_slots.insert(port, (slot, sys_name, devnum));
             }
         }
     }
@@ -565,11 +645,7 @@ pub fn start_async_probe() {
     if !has_ctrl { return }
     USB_WORKER_READY.store(true, core::sync::atomic::Ordering::Release);
     crate::task::kthread::spawn("usb_worker", || {
-        let (ctrl, sysfs_pair) = {
-            let g = USB_HOST.lock();
-            let Some(st) = g.as_ref() else { return };
-            (st.ctrl.clone(), st.sysfs_dirs.clone())
-        };
+        let Some((ctrl, sysfs_pair)) = host_context() else { return };
         // Wait out remaining USB 2.0 connect-debounce window (250 ms from xHCI RUN=1)
         let started = ctrl.started_ns.load(core::sync::atomic::Ordering::Acquire);
         let target = started.saturating_add(250_000_000);
@@ -587,27 +663,38 @@ pub fn start_async_probe() {
             if already { continue }
             let Some(speed) = ctrl.probe_and_reset_port(port) else { continue };
             let sys_name = format!("1-{}", port);
-            let mut devnum = {
-                let mut g = USB_HOST.lock();
-                let Some(st) = g.as_mut() else { return };
-                let n = st.next_devnum;
-                st.next_devnum = st.next_devnum.saturating_add(1);
-                n
-            };
-            if let Some(slot) = enumerate_device(&ctrl, &sys_res, port, 0, 0, speed, 0, 0, sys_name.clone(), &mut devnum) {
+            let Some(mut next_devnum) = peek_next_devnum() else { return };
+            if let Some((slot, devnum)) = enumerate_device(&ctrl, &sys_res, port, 0, 0, speed, 0, 0, sys_name.clone(), &mut next_devnum) {
                 if let Some(st) = USB_HOST.lock().as_mut() {
-                    st.next_devnum = st.next_devnum.max(devnum);
-                    st.root_slots.insert(port, (slot, sys_name));
+                    st.next_devnum = next_devnum;
+                    st.root_slots.insert(port, (slot, sys_name, devnum));
                 }
             }
         }
-        // Service ongoing USB hotplug events on this dedicated thread
+        // Clear any residual root-port change bits after initial scan so xHCI is armed
+        // for all subsequent EV_PORT_STATUS interrupts.
+        for port in 1..=ctrl.max_ports {
+            ctrl.clear_port_change_bits(port);
+        }
+        // Service ongoing USB hotplug events purely on interrupts (root EV_PORT_STATUS + hub Interrupt IN)
         loop {
-            let port = crate::task::wait::wait_until(&[&USB_PORT_WQ], None, || {
-                USB_PORT_Q.lock().pop_front()
+            enum UsbEv {
+                RootPort(u8),
+                Hub(u8),
+            }
+            let ev = crate::task::wait::wait_until(&[&USB_PORT_WQ], None, || {
+                if let Some(p) = USB_PORT_Q.lock().pop_front() {
+                    return Some(UsbEv::RootPort(p));
+                }
+                if let Some(h) = hub::pop_pending() {
+                    return Some(UsbEv::Hub(h));
+                }
+                None
             });
-            if let Ok(p) = port {
-                handle_port_change(p);
+            match ev {
+                Ok(UsbEv::RootPort(p)) => handle_port_change(p),
+                Ok(UsbEv::Hub(h)) => hub::handle_change(h),
+                Err(_) => {}
             }
         }
     });

@@ -51,6 +51,8 @@ const ELEM_ACCESS_RW: u32 = 1 | 2; // READ | WRITE
 const MIXER_ELEMS: &[(u32, &str, i32, i64, i64)] = &[
     (1, "Master Playback Volume", ELEM_TYPE_INTEGER, 0, 100),
     (2, "Master Playback Switch", ELEM_TYPE_BOOLEAN, 0, 1),
+    (3, "Capture Volume", ELEM_TYPE_INTEGER, 0, 100),
+    (4, "Capture Switch", ELEM_TYPE_BOOLEAN, 0, 1),
 ];
 
 fn write_elem_id(dst: &mut [u8], numid: u32, name: &str) {
@@ -137,6 +139,8 @@ impl CtlFile {
         let val: i64 = match numid {
             1 => super::mixer::master_volume() as i64,
             2 => if super::mixer::master_muted() { 0 } else { 1 },
+            3 => super::mixer::capture_volume() as i64,
+            4 => if super::mixer::capture_muted() { 0 } else { 1 },
             _ => return Err(ENOENT),
         };
         uaccess::copy_to_user(arg + 72, &val.to_le_bytes())?;
@@ -153,6 +157,8 @@ impl CtlFile {
         match numid {
             1 => super::mixer::set_master_volume(val.clamp(0, 100) as u32),
             2 => super::mixer::set_master_muted(val == 0),
+            3 => super::mixer::set_capture_volume(val.clamp(0, 100) as u32),
+            4 => super::mixer::set_capture_muted(val == 0),
             _ => return Err(ENOENT),
         }
         Ok(0)

@@ -26,6 +26,7 @@ pub mod gpu;
 pub mod firmware;
 pub mod sched;
 pub mod platform;
+pub mod i2c;
 pub mod modeset;
 pub mod drm_nv;
 
@@ -74,6 +75,7 @@ pub fn init() {
     }
     dev::TRACE.store(crate::cmdline().split(' ').any(|a| a == "nvtrace"), core::sync::atomic::Ordering::Relaxed);
     dev::init();
+    i2c::init();
     procfs();
     sysfs();
     gpu::probe_gpus();

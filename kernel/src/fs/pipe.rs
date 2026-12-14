@@ -97,14 +97,25 @@ impl PipeState {
     }
 }
 
-pub struct Pipe { st: RawSpinLock<PipeState>, wq: WaitQueue, ino: u64, is_fifo: bool }
+pub struct Pipe { st: RawSpinLock<PipeState>, wq: WaitQueue, ino: u64, uid: u32, gid: u32, is_fifo: bool }
+
+fn current_ugid() -> (u32, u32) {
+    if crate::arch::gdt::current_ptr() != 0 {
+        let c = task::current().proc.creds();
+        (c.euid, c.egid)
+    } else {
+        (0, 0)
+    }
+}
 
 impl Pipe {
     pub fn new() -> Arc<Pipe> {
-        Arc::new(Pipe { st: RawSpinLock::new(PipeState::new()), wq: WaitQueue::new(), ino: alloc_ino(), is_fifo: false })
+        let (uid, gid) = current_ugid();
+        Arc::new(Pipe { st: RawSpinLock::new(PipeState::new()), wq: WaitQueue::new(), ino: alloc_ino(), uid, gid, is_fifo: false })
     }
     pub fn new_fifo() -> Arc<Pipe> {
-        Arc::new(Pipe { st: RawSpinLock::new(PipeState::new()), wq: WaitQueue::new(), ino: alloc_ino(), is_fifo: true })
+        let (uid, gid) = current_ugid();
+        Arc::new(Pipe { st: RawSpinLock::new(PipeState::new()), wq: WaitQueue::new(), ino: alloc_ino(), uid, gid, is_fifo: true })
     }
     fn do_read(&self, buf: &mut IoBuf, nonblock: bool) -> KResult<usize> {
         let want = buf.len();
@@ -152,33 +163,39 @@ impl Pipe {
             }
         }
         // General / demand-paging fallback (kernel buffers or unmapped user buffers)
-        let avail = wait_until(&[&self.wq], None, || {
-            let s = self.st.lock();
-            if s.len > 0 { return Some(Ok(s.len)) }
-            if s.writers == 0 { return Some(Ok(0)) }
-            if nonblock { return Some(Err(EAGAIN)) }
-            None
-        })??;
-        if avail == 0 { return Ok(0) }
         let mut tmp_storage = [0u8; 4096];
         let tmp = &mut tmp_storage;
-        let mut done = 0;
-        while done < want {
-            let n = {
-                let mut s = self.st.lock();
-                let n = (want - done).min(s.len).min(tmp.len());
-                if n == 0 { break }
-                let (a, b) = s.read_slices(n);
-                tmp[..a.len()].copy_from_slice(a);
-                if !b.is_empty() { tmp[a.len()..n].copy_from_slice(b); }
-                s.advance_read(n);
-                n
-            };
-            if let Err(e) = buf.put(done, &tmp[..n]) { self.wq.wake_all(); return if done > 0 { Ok(done) } else { Err(e) } }
-            done += n;
+        loop {
+            let avail = wait_until(&[&self.wq], None, || {
+                let s = self.st.lock();
+                if s.len > 0 { return Some(Ok(s.len)) }
+                if s.writers == 0 { return Some(Ok(0)) }
+                if nonblock { return Some(Err(EAGAIN)) }
+                None
+            })??;
+            if avail == 0 { return Ok(0) }
+            let mut done = 0;
+            while done < want {
+                let n = {
+                    let mut s = self.st.lock();
+                    let n = (want - done).min(s.len).min(tmp.len());
+                    if n == 0 { break }
+                    let (a, b) = s.read_slices(n);
+                    tmp[..a.len()].copy_from_slice(a);
+                    if !b.is_empty() { tmp[a.len()..n].copy_from_slice(b); }
+                    s.advance_read(n);
+                    n
+                };
+                if let Err(e) = buf.put(done, &tmp[..n]) { self.wq.wake_all(); return if done > 0 { Ok(done) } else { Err(e) } }
+                done += n;
+            }
+            if done > 0 {
+                self.wq.wake_all();
+                return Ok(done);
+            }
+            // Another concurrent reader drained the pipe between `wait_until` and re-locking
+            // `self.st`; loop back instead of returning spurious EOF while writers remain.
         }
-        self.wq.wake_all();
-        Ok(done)
     }
     fn do_write(&self, src: &IoSrc, nonblock: bool) -> KResult<usize> {
         let total = src.len();
@@ -189,7 +206,7 @@ impl Pipe {
             while done < total {
                 let rem = total - done;
                 let atomic = rem <= PIPE_BUF;
-                let need = if atomic { rem } else if nonblock { PIPE_BUF } else { 1 };
+                let need = if atomic { rem } else { 1 };
                 let step = {
                     let mut s = self.st.lock();
                     if s.readers == 0 {
@@ -259,7 +276,7 @@ impl Pipe {
                 let s = self.st.lock();
                 if s.readers == 0 { return Some(Err(EPIPE)) }
                 let space = s.write_space();
-                let need = if atomic { total - done } else if nonblock { PIPE_BUF.min(s.cap) } else { 1 };
+                let need = if atomic { total - done } else { 1 };
                 if space >= need { return Some(Ok(space)) }
                 if nonblock { return Some(Err(EAGAIN)) }
                 None
@@ -380,7 +397,7 @@ impl Pipe {
 }
 
 impl Inode for Pipe {
-    fn stat(&self) -> Stat { Stat { dev: 9, ino: self.ino, mode: S_IFIFO | 0o600, nlink: 1, blksize: 4096, ..Default::default() } }
+    fn stat(&self) -> Stat { Stat { dev: 9, ino: self.ino, mode: S_IFIFO | 0o600, nlink: 1, uid: self.uid, gid: self.gid, blksize: 4096, ..Default::default() } }
     fn seekable(&self) -> bool { false }
     fn read_at(&self, _o: u64, buf: &mut IoBuf, f: Option<&File>) -> KResult<usize> { self.do_read(buf, f.map(|f| f.nonblock()).unwrap_or(false)) }
     fn write_at(&self, _o: u64, src: &IoSrc, f: Option<&File>) -> KResult<usize> { self.do_write(src, f.map(|f| f.nonblock()).unwrap_or(false)) }

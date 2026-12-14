@@ -254,11 +254,20 @@ impl Inode for Tty {
                 } else {
                     uaccess::read(arg)?
                 };
-                let mut ld = self.ld.lock();
-                if cmd == TCSETSF || cmd == TCSETSF2 { ld.ready.clear(); ld.line.clear(); }
-                // leaving canonical mode: pending line becomes readable
-                if ld.t.lflag & ICANON != 0 && t.lflag & ICANON == 0 { let l = core::mem::take(&mut ld.line); ld.ready.extend(l); }
-                ld.t = t;
+                let woke = {
+                    let mut ld = self.ld.lock();
+                    if cmd == TCSETSF || cmd == TCSETSF2 { ld.ready.clear(); ld.line.clear(); }
+                    // leaving canonical mode: pending line becomes readable
+                    let mut moved = false;
+                    if ld.t.lflag & ICANON != 0 && t.lflag & ICANON == 0 && !ld.line.is_empty() {
+                        let l = core::mem::take(&mut ld.line);
+                        ld.ready.extend(l);
+                        moved = true;
+                    }
+                    ld.t = t;
+                    moved
+                };
+                if woke { self.wq.wake_all(); }
                 Ok(0)
             }
             TIOCGWINSZ => { let w = self.ld.lock().winsize; uaccess::write(arg, &w)?; Ok(0) }

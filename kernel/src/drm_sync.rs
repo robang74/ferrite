@@ -1,4 +1,4 @@
-//! Linux DRM Syncobj + Timeline Syncobj (`DRM_IOCTL_SYNCOBJ_*`, `0xC0..=0xCA`)
+//! Linux DRM Syncobj + Timeline Syncobj (`DRM_IOCTL_SYNCOBJ_*`, `0xBF..=0xCF`)
 //! and `sync_file` FD (`poll`, `SYNC_IOC_MERGE`, `SYNC_IOC_FILE_INFO`) for modern
 //! explicit synchronization (`wlroots` / Wayland `linux-drm-syncobj-v1`, Vulkan,
 #![deny(unsafe_code)]
@@ -17,6 +17,7 @@ use crate::{
     fs::{alloc_ino, File, Inode, Stat, O_RDWR, POLLIN, POLLRDNORM, S_IFREG},
     mm::uaccess,
     sync::SpinLock,
+    syscall::poll::EventFdSignal,
     task::{current, wait::{wait_until, WaitQueue}},
 };
 
@@ -119,18 +120,24 @@ impl Inode for SyncFile {
                 uaccess::copy_from_user(&mut b, arg)?;
                 let fd2 = ne_u32(&b, 32) as i32;
                 let f2 = SyncFile::from_fd(fd2)?;
-                let merged = DrmFence::new(self.fence.is_signaled() && f2.is_signaled());
-                if !merged.is_signaled() {
-                    let rem = Arc::new(AtomicU32::new((!self.fence.is_signaled()) as u32 + (!f2.is_signaled()) as u32));
-                    if !self.fence.is_signaled() {
+                let merged = if self.fence.is_signaled() && f2.is_signaled() {
+                    DrmFence::new(true)
+                } else {
+                    let merged = DrmFence::new(false);
+                    // Register on both unconditionally; `add_callback` invokes immediately if
+                    // already signaled, eliminating the TOCTOU window where a fence signals
+                    // between checking `is_signaled()` and registering its callback.
+                    let rem = Arc::new(AtomicU32::new(2));
+                    {
                         let m = merged.clone(); let r = rem.clone();
                         self.fence.add_callback(move || { if r.fetch_sub(1, Ordering::AcqRel) == 1 { m.signal(); } });
                     }
-                    if !f2.is_signaled() {
+                    {
                         let m = merged.clone(); let r = rem.clone();
                         f2.add_callback(move || { if r.fetch_sub(1, Ordering::AcqRel) == 1 { m.signal(); } });
                     }
-                }
+                    merged
+                };
                 let out_fd = SyncFile::create_fd(merged, true)?;
                 b[36..40].copy_from_slice(&out_fd.to_ne_bytes());
                 uaccess::copy_to_user(arg, &b)?;
@@ -166,11 +173,59 @@ impl Inode for SyncFile {
     fn as_any(&self) -> &dyn Any { self }
 }
 
+struct EventWait {
+    point: u64,
+    available: bool,
+    event: EventFdSignal,
+}
+
+impl EventWait {
+    // add_callback can run synchronously. Never call under the syncobj lock.
+    fn arm(self, fence: Arc<DrmFence>) {
+        if self.available {
+            self.event.signal();
+        } else {
+            fence.add_callback(move || self.event.signal());
+        }
+    }
+}
+
 struct SyncObjState {
     /// Binary fence (point 0) + timeline points (`point -> fence`).
     binary: Option<Arc<DrmFence>>,
     timeline: BTreeMap<u64, Arc<DrmFence>>,
     signaled_point: u64,
+    pending: Vec<EventWait>,
+}
+
+impl SyncObjState {
+    fn lookup(&self, point: u64) -> Option<Arc<DrmFence>> {
+        if point == 0 {
+            if let Some(f) = &self.binary { return Some(f.clone()) }
+            if let Some(f) = self.timeline.values().next_back() { return Some(f.clone()) }
+            if self.signaled_point > 0 { return Some(DrmFence::new(true)) }
+            return None;
+        }
+        if self.signaled_point >= point {
+            return Some(DrmFence::new(true));
+        }
+        if let Some(f) = self.timeline.get(&point) {
+            return Some(f.clone());
+        }
+        self.timeline.range(point..).next().map(|(_, f)| f.clone())
+    }
+
+    // Resolve under the same lock as submission so a racing reset or
+    // replacement cannot steal an already submitted wait.
+    fn submitted(&mut self) -> Vec<(EventWait, Arc<DrmFence>)> {
+        let mut ready = Vec::new();
+        for i in (0..self.pending.len()).rev() {
+            if let Some(fence) = self.lookup(self.pending[i].point) {
+                ready.push((self.pending.swap_remove(i), fence));
+            }
+        }
+        ready
+    }
 }
 
 /// Kernel DRM SyncObj supporting both binary and 64-bit timeline points.
@@ -186,6 +241,7 @@ impl SyncObj {
                 binary: if signaled { Some(DrmFence::new(true)) } else { None },
                 timeline: BTreeMap::new(),
                 signaled_point: 0,
+                pending: Vec::new(),
             }),
             wq: WaitQueue::new(),
         })
@@ -193,28 +249,50 @@ impl SyncObj {
 
     pub fn add_point(self: &Arc<Self>, point: u64, fence: Arc<DrmFence>) {
         let already = fence.is_signaled();
-        let replaced = {
+        let (replaced, pruned, ready) = {
             let mut s = self.st.lock();
-            if point == 0 {
-                s.binary.replace(fence.clone())
-            } else {
-                if already && point > s.signaled_point {
+            let (old, removed) = if point == 0 {
+                (s.binary.replace(fence.clone()), BTreeMap::new())
+            } else if already {
+                if point > s.signaled_point {
                     s.signaled_point = point;
                 }
-                s.timeline.insert(point, fence.clone())
-            }
+                let cut = s.signaled_point.saturating_add(1);
+                let keep = s.timeline.split_off(&cut);
+                let old = core::mem::replace(&mut s.timeline, keep);
+                (None, old)
+            } else if point <= s.signaled_point {
+                (None, BTreeMap::new())
+            } else {
+                (s.timeline.insert(point, fence.clone()), BTreeMap::new())
+            };
+            (old, removed, s.submitted())
         };
+        for (wait, f) in ready { wait.arm(f); }
         drop(replaced);
+        drop(pruned);
         if already {
             self.wq.wake_all();
         } else {
             let weak = Arc::downgrade(self);
+            let expected = Arc::downgrade(&fence);
             fence.add_callback(move || {
                 if let Some(so) = weak.upgrade() {
-                    if point != 0 {
+                    let pruned = if point != 0 {
                         let mut s = so.st.lock();
-                        if point > s.signaled_point { s.signaled_point = point; }
-                    }
+                        if point > s.signaled_point && s.timeline.get(&point)
+                            .is_some_and(|f| Arc::as_ptr(f) == expected.as_ptr()) {
+                            s.signaled_point = point;
+                            let cut = s.signaled_point.saturating_add(1);
+                            let keep = s.timeline.split_off(&cut);
+                            core::mem::replace(&mut s.timeline, keep)
+                        } else {
+                            BTreeMap::new()
+                        }
+                    } else {
+                        BTreeMap::new()
+                    };
+                    drop(pruned);
                     so.wq.wake_all();
                 }
             });
@@ -223,11 +301,11 @@ impl SyncObj {
     }
 
     pub fn signal_point(&self, point: u64) {
-        // Collect fences to signal and replaced fences while holding `st`, then
+        // Collect fences to signal and pruned fences while holding `st`, then
         // drop `st` BEFORE signaling or dropping old fences.
         let mut to_signal: Vec<Arc<DrmFence>> = Vec::new();
-        let mut replaced: Option<Arc<DrmFence>> = None;
-        {
+        let mut pruned: BTreeMap<u64, Arc<DrmFence>> = BTreeMap::new();
+        let ready = {
             let mut s = self.st.lock();
             if point == 0 {
                 if let Some(f) = &s.binary {
@@ -237,18 +315,22 @@ impl SyncObj {
                 }
             } else {
                 if point > s.signaled_point { s.signaled_point = point; }
-                for (&pt, f) in s.timeline.iter() {
-                    if pt <= point && !f.is_signaled() {
+                let cut = s.signaled_point.saturating_add(1);
+                let keep = s.timeline.split_off(&cut);
+                pruned = core::mem::replace(&mut s.timeline, keep);
+                for f in pruned.values() {
+                    if !f.is_signaled() {
                         to_signal.push(f.clone());
                     }
                 }
-                replaced = s.timeline.insert(point, DrmFence::new(true));
             }
-        }
-        drop(replaced);
+            s.submitted()
+        };
+        for (wait, f) in ready { wait.arm(f); }
         for f in to_signal {
             f.signal();
         }
+        drop(pruned);
         self.wq.wake_all();
     }
 
@@ -263,18 +345,20 @@ impl SyncObj {
     }
 
     pub fn find_fence(&self, point: u64) -> Option<Arc<DrmFence>> {
-        let s = self.st.lock();
-        if point == 0 {
-            if let Some(f) = &s.binary { return Some(f.clone()) }
-            return s.timeline.values().next_back().cloned();
+        self.st.lock().lookup(point)
+    }
+
+    fn watch(&self, wait: EventWait) -> KResult<()> {
+        let mut s = self.st.lock();
+        if let Some(fence) = s.lookup(wait.point) {
+            drop(s);
+            wait.arm(fence);
+        } else {
+            if s.pending.len() >= 4096 { return Err(ENOMEM) }
+            s.pending.try_reserve(1).map_err(|_| ENOMEM)?;
+            s.pending.push(wait);
         }
-        if s.signaled_point >= point {
-            return Some(DrmFence::new(true));
-        }
-        if let Some(f) = s.timeline.get(&point) {
-            return Some(f.clone());
-        }
-        s.timeline.range(point..).next().map(|(_, f)| f.clone())
+        Ok(())
     }
 
     pub fn query_point(&self, last_submitted: bool) -> u64 {
@@ -296,7 +380,7 @@ impl SyncObj {
     pub fn is_point_available(&self, point: u64) -> bool {
         let s = self.st.lock();
         if point == 0 {
-            s.binary.is_some() || !s.timeline.is_empty()
+            s.binary.is_some() || !s.timeline.is_empty() || s.signaled_point > 0
         } else {
             s.signaled_point >= point || s.timeline.range(point..).next().is_some()
         }
@@ -306,7 +390,7 @@ impl SyncObj {
         let s = self.st.lock();
         if point == 0 {
             s.binary.as_ref().map(|f| f.is_signaled()).unwrap_or(false)
-                || s.timeline.values().next_back().map(|f| f.is_signaled()).unwrap_or(false)
+                || s.timeline.values().next_back().map(|f| f.is_signaled()).unwrap_or(s.signaled_point > 0)
         } else {
             s.signaled_point >= point
                 || s.timeline.range(point..).next().map(|(_, f)| f.is_signaled()).unwrap_or(false)
@@ -344,7 +428,7 @@ impl SyncObjTable {
         h
     }
 
-    /// Dispatch `DRM_IOCTL_SYNCOBJ_*` (`nr = 0xBF..=0xC5 | 0xCA..=0xCD`).
+    /// Dispatch `DRM_IOCTL_SYNCOBJ_*` (`nr = 0xBF..=0xC5 | 0xCA..=0xCD | 0xCF`).
     pub fn ioctl(&self, nr: u32, b: &mut [u8]) -> KResult<i64> {
         let g32 = |o: usize| ne_u32(b, o);
         let g64 = |o: usize| ne_u64(b, o);
@@ -464,6 +548,19 @@ impl SyncObjTable {
                 let dst_pt = g64(16);
                 let fence = src.find_fence(src_pt).ok_or(EINVAL)?;
                 dst.add_point(dst_pt, fence);
+            }
+            0xCF => { // DRM_IOCTL_SYNCOBJ_EVENTFD
+                const WAIT_AVAILABLE: u32 = 1 << 2;
+                if b.len() < 24 || g32(4) & !WAIT_AVAILABLE != 0 || g32(20) != 0 {
+                    return Err(EINVAL);
+                }
+                // wlroots probes with handle 0 and fd -1. Linux checks the handle first.
+                let obj = self.get(g32(0))?;
+                obj.watch(EventWait {
+                    point: g64(8),
+                    available: g32(4) & WAIT_AVAILABLE != 0,
+                    event: EventFdSignal::from_fd(g32(16) as i32)?,
+                })?;
             }
             0xCD => { // DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL { u64 handles; u64 points; u32 count_handles; u32 flags; }
                 let count = g32(16) as usize;

@@ -212,11 +212,18 @@ pub fn notify(key: Key, mask: u32, cookie: u32, name: &[u8]) {
         let mut out = Vec::new();
         let mut removed = 0usize;
         list.retain(|w| {
-            let Some(fd) = w.fd.upgrade() else {
+            if w.fd.strong_count() == 0 {
                 removed += 1;
                 return false;
-            };
+            }
+            // Only call `upgrade()` when we will store the `Arc<InotifyFd>` in `out`
+            // (which outlives `REGISTRY.lock()`); dropping the final `Arc<InotifyFd>`
+            // here would re-enter `REGISTRY.lock()` in `InotifyFd::drop` and deadlock!
             if (w.mask & mask & IN_ALL_EVENTS) != 0 {
+                let Some(fd) = w.fd.upgrade() else {
+                    removed += 1;
+                    return false;
+                };
                 let oneshot = (w.mask & IN_ONESHOT) != 0;
                 out.push((fd, w.wd, oneshot));
                 if oneshot {

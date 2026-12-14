@@ -297,7 +297,7 @@ impl Inode for NvModesetFile {
 #[unsafe(no_mangle)] pub extern "C" fn nvkms_debug_force_color_space() -> u32 { 0 }
 #[unsafe(no_mangle)] pub extern "C" fn nvkms_enable_overlay_layers() -> u8 { 1 }
 #[unsafe(no_mangle)] pub extern "C" fn nvkms_opportunistic_flip_sync() -> u8 { 1 }
-#[unsafe(no_mangle)] pub extern "C" fn nvkms_debug_logging() -> u8 { 1 }
+#[unsafe(no_mangle)] pub extern "C" fn nvkms_debug_logging() -> u8 { 0 }
 #[unsafe(no_mangle)] pub extern "C" fn nvkms_extcon_report_hdmi(_state: u8) {}
 #[unsafe(no_mangle)] pub extern "C" fn nvkms_extcon_report_hdmi_audio(_state: u8) {}
 
@@ -382,7 +382,7 @@ pub unsafe extern "C" fn nvkms_log(level: i32, gpu_prefix: *const u8, msg: *cons
 pub extern "C" fn nvkms_usleep(usec: u64) {
     let end = time::now().saturating_add(usec.saturating_mul(1000));
     if usec >= 1000 && may_sleep() {
-        let _ = crate::task::wait::sleep_until(end);
+        crate::task::wait::sleep_until_uninterruptible(end);
     } else {
         while time::now() < end { cpu::pause(); }
     }

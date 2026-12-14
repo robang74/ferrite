@@ -24,7 +24,7 @@ use crate::blk::{self, BlockDevice};
 use crate::errno::*;
 use crate::mm::{frame, p2v};
 use crate::sync::{CachePadded, RawSpinLock, SleepMutex, SpinLock};
-use crate::task::wait::{wait_until, WaitQueue};
+use crate::task::wait::WaitQueue;
 use policy::*;
 
 const ADMIN_DEPTH: usize = 64;
@@ -375,18 +375,10 @@ struct NvmeCtrl {
     fence: SpinLock<Option<WriteFence>>,
 }
 
-/// Sleep on `wq` until `cond` holds or `deadline` passes. Block I/O is not
-/// interruptible: with a signal pending every sleep returns at once, so poll
-/// (yielding the CPU) until the deadline instead.
-fn wait_io<R>(wq: &WaitQueue, deadline: u64, mut cond: impl FnMut() -> Option<R>) -> Option<R> {
-    match wait_until(&[wq], Some(deadline), &mut cond) {
-        Ok(r) => Some(r),
-        Err(_) => loop {
-            if let Some(r) = cond() { break Some(r) }
-            if crate::time::now() >= deadline { break None }
-            crate::task::sched::schedule();
-        },
-    }
+/// Sleep on `wq` until `cond` holds or `deadline` passes. Block I/O is
+/// uninterruptible so pending user signals never degrade NVMe waits into 100% CPU spins.
+fn wait_io<R>(wq: &WaitQueue, deadline: u64, cond: impl FnMut() -> Option<R>) -> Option<R> {
+    crate::task::wait::wait_uninterruptible_until(&[wq], deadline, cond)
 }
 
 impl NvmeCtrl {

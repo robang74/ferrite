@@ -322,6 +322,10 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, ev: u64) -> R {
             if op == 1 {
                 if let (Some(wq), Some(ep_arc)) = (target.inode.wait_queue(), ep.arc()) {
                     wq.add_epoll(&ep_arc, fd);
+                    // Re-mark ready AFTER watcher registration so any event + concurrent
+                    // epoll_wait in the window between releasing `ep.inner` and `add_epoll`
+                    // cannot drop a readiness transition.
+                    ep.notify_ready(fd);
                 }
             }
         }
@@ -385,11 +389,18 @@ fn epoll_collect_into(ep: &Epoll, max: usize, out: &mut [(u32, u64)]) -> usize {
             let Some(fd) = st.ready.pop_front() else { break };
             let Some(it) = st.items.get_mut(&fd) else { continue };
             it.in_ready = false;
+            // Check liveness and `disabled` BEFORE `upgrade()` so we never drop
+            // an `Arc<File>` while holding `ep.inner.lock()` (File::drop ->
+            // WaitQueue::wake_all -> Epoll::notify_ready would self-deadlock!).
+            if it.file.strong_count() == 0 {
+                st.items.remove(&fd);
+                continue;
+            }
+            if it.disabled { continue }
             let Some(f) = it.file.upgrade() else {
                 st.items.remove(&fd);
                 continue;
             };
-            if it.disabled { continue }
             let item = (fd, f, it.events, it.data, it.seen);
             if ncand < cand_stack.len() {
                 cand_stack[ncand] = Some(item);
@@ -451,26 +462,36 @@ fn epoll_collect_into(ep: &Epoll, max: usize, out: &mut [(u32, u64)]) -> usize {
 
     // Phase 3: under `ep.inner.lock()`, commit only still-live entries to `out`
     // and re-arm level-triggered / overflow items without duplicates.
+    // CRITICAL: borrow `&Polled` (never take ownership of `f: Arc<File>` or
+    // call `it.file.upgrade()` into a temporary) while `ep.inner.lock()` is
+    // held! If another CPU concurrently closed the last fd for `f`, dropping
+    // the final `Arc<File>` under `ep.inner` invokes `File::drop -> wake_all
+    // -> notify_watchers_slow -> ep.notify_ready -> ep.inner.lock()` and
+    // self-deadlocks with IRQs disabled. `polled_stack` and `polled_heap`
+    // outlive `st` and drop all `Arc<File>` refs only after releasing the lock.
     let mut n = 0usize;
+    let mut requeued = false;
     if npolled > 0 || !polled_heap.is_empty() || nreq > 0 || !requeue_heap.is_empty() {
         let mut st = ep.inner.lock();
-        let mut commit = |(fd, f, events, data, r, new_seen): Polled| {
+        let mut commit = |&(fd, ref f, events, data, r, new_seen): &Polled| {
             if n >= limit {
                 if let Some(it) = st.items.get_mut(&fd) {
                     if !it.disabled && !it.in_ready {
                         it.in_ready = true;
                         st.ready.push_back(fd);
+                        requeued = true;
                     }
                 }
                 return;
             }
             let Some(it) = st.items.get_mut(&fd) else { return };
-            if it.disabled || it.data != data { return }
-            let Some(cur_f) = it.file.upgrade() else {
+            if it.file.strong_count() == 0 {
                 st.items.remove(&fd);
                 return;
-            };
-            if !Arc::ptr_eq(&cur_f, &f) { return }
+            }
+            if it.disabled || it.data != data { return }
+            // Sound & ABA-free: `f: &Arc<File>` keeps the allocation alive for all of Phase 3.
+            if !core::ptr::eq(it.file.as_ptr(), Arc::as_ptr(f)) { return }
             if events & EPOLLET != 0 {
                 it.seen = new_seen;
             }
@@ -481,17 +502,17 @@ fn epoll_collect_into(ep: &Epoll, max: usize, out: &mut [(u32, u64)]) -> usize {
             } else if it.events & EPOLLET == 0 && !it.in_ready {
                 it.in_ready = true;
                 st.ready.push_back(fd);
+                requeued = true;
             }
         };
-        for slot in &mut polled_stack[..npolled] {
-            if let Some(p) = slot.take() { commit(p); }
-        }
-        for p in polled_heap { commit(p); }
+        for p in polled_stack[..npolled].iter().flatten() { commit(p); }
+        for p in &polled_heap { commit(p); }
         for &fd in &requeue_stack[..nreq] {
             if let Some(it) = st.items.get_mut(&fd) {
                 if !it.disabled && !it.in_ready {
                     it.in_ready = true;
                     st.ready.push_back(fd);
+                    requeued = true;
                 }
             }
         }
@@ -500,9 +521,14 @@ fn epoll_collect_into(ep: &Epoll, max: usize, out: &mut [(u32, u64)]) -> usize {
                 if !it.disabled && !it.in_ready {
                     it.in_ready = true;
                     st.ready.push_back(fd);
+                    requeued = true;
                 }
             }
         }
+    }
+    // Wake sibling `epoll_wait` threads if level-triggered or overflow items were re-queued.
+    if requeued {
+        ep.wq.wake_all();
     }
     n
 }
@@ -537,36 +563,73 @@ fn epoll_wait_deadline(epfd: i32, evs: u64, max: i32, deadline: Option<u64>, mas
     }
     let ef = epoll_of(epfd)?;
     let ep = ef.inode.as_any().downcast_ref::<Epoll>().ok_or(EINVAL)?;
-    let collect_vec = || -> Vec<(u32, u64)> {
-        let mut buf = alloc::vec![(0u32, 0u64); maxu];
-        let n = epoll_collect_into(ep, maxu, &mut buf);
-        buf.truncate(n);
-        buf
-    };
-    let ready = with_sigmask(mask, || {
-        let ready = collect_vec();
-        if !ready.is_empty() { return Ok(ready) }
+    // Reuse a single stack buffer (maxu <= 64) or single heap Vec across all wake checks
+    // instead of allocating up to 64 KiB on every `wait_until` retry.
+    let mut stack_buf = [(0u32, 0u64); 64];
+    let mut heap_buf: Vec<(u32, u64)> = if maxu > 64 { alloc::vec![(0u32, 0u64); maxu] } else { Vec::new() };
+    let n = with_sigmask(mask, || -> KResult<usize> {
+        let out: &mut [(u32, u64)] = if maxu <= 64 { &mut stack_buf[..maxu] } else { &mut heap_buf[..maxu] };
+        let got = epoll_collect_into(ep, maxu, out);
+        if got > 0 { return Ok(got) }
         if current().signal_pending() { return Err(EINTR) }
-        if deadline.map(|d| d <= crate::time::now()).unwrap_or(false) { return Ok(ready) }
-        match wait_until(&[&ep.wq], deadline, || { let v = collect_vec(); if v.is_empty() { None } else { Some(v) } }) {
-            Ok(v) => Ok(v), Err(ETIMEDOUT) => Ok(Vec::new()), Err(_) => Err(EINTR),
+        if deadline.map(|d| d <= crate::time::now()).unwrap_or(false) { return Ok(0) }
+        match wait_until(&[&ep.wq], deadline, || {
+            let g = epoll_collect_into(ep, maxu, out);
+            if g == 0 { None } else { Some(g) }
+        }) {
+            Ok(g) => Ok(g),
+            Err(ETIMEDOUT) => Ok(0),
+            Err(_) => Err(EINTR),
         }
     })?;
-    if !ready.is_empty() {
-        let mut raw = alloc::vec![0u8; ready.len() * 12];
-        for (i, &(r, d)) in ready.iter().enumerate() {
-            let off = i * 12;
-            raw[off..off + 4].copy_from_slice(&r.to_ne_bytes());
-            raw[off + 4..off + 12].copy_from_slice(&d.to_ne_bytes());
+    if n > 0 {
+        let slice: &[(u32, u64)] = if maxu <= 64 { &stack_buf[..n] } else { &heap_buf[..n] };
+        if n <= 64 {
+            let mut raw_storage = [0u8; 64 * 12];
+            let raw = &mut raw_storage[..n * 12];
+            for (i, &(r, d)) in slice.iter().enumerate() {
+                let off = i * 12;
+                raw[off..off + 4].copy_from_slice(&r.to_ne_bytes());
+                raw[off + 4..off + 12].copy_from_slice(&d.to_ne_bytes());
+            }
+            uaccess::copy_to_user(evs, raw)?;
+        } else {
+            let mut raw = alloc::vec![0u8; n * 12];
+            for (i, &(r, d)) in slice.iter().enumerate() {
+                let off = i * 12;
+                raw[off..off + 4].copy_from_slice(&r.to_ne_bytes());
+                raw[off + 4..off + 12].copy_from_slice(&d.to_ne_bytes());
+            }
+            uaccess::copy_to_user(evs, &raw)?;
         }
-        uaccess::copy_to_user(evs, &raw)?;
     }
-    Ok(ready.len() as i64)
+    Ok(n as i64)
 }
 
 // ---------------- eventfd ----------------
 
 pub struct EventFd { count: SpinLock<u64>, sem: bool, wq: WaitQueue, ino: u64 }
+/// Pin the eventfd context, independent of descriptor close/reuse. Kernel
+/// producers must never sleep waiting for counter space.
+pub(crate) struct EventFdSignal(Arc<dyn Inode>);
+
+impl EventFdSignal {
+    pub(crate) fn from_fd(fd: i32) -> KResult<Self> {
+        let f = file(fd)?;
+        if !f.inode.as_any().is::<EventFd>() { return Err(EINVAL) }
+        Ok(Self(f.inode.clone()))
+    }
+
+    pub(crate) fn signal(self) {
+        if let Some(ev) = self.0.as_any().downcast_ref::<EventFd>() {
+            let mut count = ev.count.lock();
+            *count = count.saturating_add(1);
+            drop(count);
+            ev.wq.wake_all();
+        }
+    }
+}
+
 impl Inode for EventFd {
     fn stat(&self) -> Stat { Stat { dev: 11, ino: self.ino, mode: 0o600, nlink: 1, ..Default::default() } }
     fn seekable(&self) -> bool { false }
@@ -589,14 +652,14 @@ impl Inode for EventFd {
         let nb = f.map(|f| f.nonblock()).unwrap_or(false);
         wait_until(&[&self.wq], None, || {
             let mut c = self.count.lock();
-            if u64::MAX - 1 - *c >= v { *c += v; Some(Ok(())) } else if nb { Some(Err(EAGAIN)) } else { None }
+            if *c <= u64::MAX - 1 - v { *c += v; Some(Ok(())) } else if nb { Some(Err(EAGAIN)) } else { None }
         })??;
         self.wq.wake_all();
         Ok(8)
     }
     fn poll(&self, _f: &File) -> u32 {
         let c = *self.count.lock();
-        (if c > 0 { POLLIN | POLLRDNORM } else { 0 }) | (if c < u64::MAX - 1 { POLLOUT | POLLWRNORM } else { 0 })
+        (if c == u64::MAX { POLLERR } else { 0 }) | (if c > 0 { POLLIN | POLLRDNORM } else { 0 }) | (if c < u64::MAX - 1 { POLLOUT | POLLWRNORM } else { 0 })
     }
     fn wait_queue(&self) -> Option<&WaitQueue> { Some(&self.wq) }
     fn as_any(&self) -> &dyn Any { self }

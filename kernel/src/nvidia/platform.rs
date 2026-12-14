@@ -165,9 +165,8 @@ pub unsafe extern "C" fn nv_log_error(nv: *mut c_void, err_num: u32, fmt: *const
 #[unsafe(no_mangle)] pub extern "C" fn nv_audio_dynamic_power(_nv: *mut c_void) {}
 #[unsafe(no_mangle)] pub extern "C" fn nv_s2idle_pm_configured() -> u8 { 0 }
 
-// I2C Linux adapter bridge (matching Linux !CONFIG_I2C stubs in nv-i2c.c)
-#[unsafe(no_mangle)] pub extern "C" fn nv_i2c_add_adapter(_nv: *mut c_void, _port: u32) -> *mut c_void { core::ptr::null_mut() }
-#[unsafe(no_mangle)] pub extern "C" fn nv_i2c_del_adapter(_nv: *mut c_void, _data: *mut c_void) {}
+// I2C adapter add/del are implemented in `nvidia::i2c` (exposing `/dev/i2c-N`
+// via `rm_i2c_transfer`); these remaining auxiliary Linux-I2C hooks stay stubbed.
 #[unsafe(no_mangle)] pub extern "C" fn nv_i2c_transfer(_nv: *mut c_void, _p: u32, _a: u8, _m: *mut c_void, _n: i32) -> NvStatus { NV_ERR_NOT_SUPPORTED }
 #[unsafe(no_mangle)] pub extern "C" fn nv_i2c_unregister_clients(_nv: *mut c_void) {}
 #[unsafe(no_mangle)] pub extern "C" fn nv_i2c_bus_status(_nv: *mut c_void, _p: u32, _scl: *mut i32, _sda: *mut i32) -> NvStatus { NV_ERR_NOT_SUPPORTED }

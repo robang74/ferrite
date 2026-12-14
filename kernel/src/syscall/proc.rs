@@ -38,9 +38,15 @@ pub fn sys_execve(f: &mut TrapFrame, dirfd: i32, path: u64, argv: u64, envp: u64
 pub fn sys_wait4(pid: i32, status: u64, options: u32, rusage: u64) -> R {
     if options & !(WNOHANG | WUNTRACED | WCONTINUED | WALL | WCLONE | 0x2000_0000) != 0 { return Err(EINVAL) }
     let target = if pid == -1 { WaitTarget::Any } else if pid > 0 { WaitTarget::Pid(pid) } else if pid == 0 { WaitTarget::Pgid(current().proc.pgid()) } else { WaitTarget::Pgid(-pid) };
-    let (p, st, _) = process::wait(target, options | WEXITED)?;
+    let (p, st, ru) = process::wait(target, options | WEXITED)?;
     if p > 0 && status != 0 { uaccess::write(status, &st)?; }
-    if rusage != 0 { uaccess::clear_user(rusage, 144)?; }
+    if rusage != 0 {
+        if let Some(ru) = ru {
+            uaccess::write(rusage, &ru.to_linux_rusage())?;
+        } else {
+            uaccess::clear_user(rusage, 144)?;
+        }
+    }
     Ok(p as i64)
 }
 
@@ -59,7 +65,7 @@ pub fn sys_waitid(idtype: u32, id: i32, info: u64, options: u32, rusage: u64) ->
         _ => return Err(EINVAL),
     };
     if options & (WEXITED | WUNTRACED | WCONTINUED) == 0 { return Err(EINVAL) }
-    let (p, st, _) = process::wait(target, options)?;
+    let (p, st, ru) = process::wait(target, options)?;
     if info != 0 {
         let mut si = SigInfo::default();
         if p > 0 {
@@ -74,7 +80,13 @@ pub fn sys_waitid(idtype: u32, id: i32, info: u64, options: u32, rusage: u64) ->
             uaccess::clear_user(info, 128)?;
         }
     }
-    if rusage != 0 { uaccess::clear_user(rusage, 144)?; }
+    if rusage != 0 {
+        if let Some(ru) = ru {
+            uaccess::write(rusage, &ru.to_linux_rusage())?;
+        } else {
+            uaccess::clear_user(rusage, 144)?;
+        }
+    }
     Ok(0)
 }
 
@@ -686,12 +698,46 @@ pub fn sys_prlimit(pid: i32, res: u32, new: u64, old: u64) -> R {
 
 pub fn sys_getrusage(who: i32, buf: u64) -> R {
     if who != 0 && who != -1 && who != 1 { return Err(EINVAL) }
-    let mut b = [0u64; 18];
-    let t = current().cpu_time_ns().max(1_000);
-    b[0] = t / 1_000_000_000; b[1] = (t / 1000) % 1_000_000;
-    let (_, rss) = current().mm_ref().mem_stats();
-    b[4] = (rss.max(1) * 4) as u64; // ru_maxrss in KiB
-    uaccess::write(buf, &b)?;
+    let cur = current();
+    let ru = match who {
+        0 => {
+            // RUSAGE_SELF: exited threads + all live threads in this process
+            let (_, rss) = cur.mm_ref().mem_stats();
+            let pi = cur.proc.inner.lock();
+            let mut total = pi.self_rusage;
+            for th in &pi.threads {
+                let (ut, st) = th.split_times_ns();
+                total.utime_ns = total.utime_ns.saturating_add(ut);
+                total.stime_ns = total.stime_ns.saturating_add(st);
+                total.minflt = total.minflt.saturating_add(th.minflt.load(Ordering::Relaxed));
+                total.majflt = total.majflt.saturating_add(th.majflt.load(Ordering::Relaxed));
+                total.nvcsw = total.nvcsw.saturating_add(th.nvcsw.load(Ordering::Relaxed));
+                total.nivcsw = total.nivcsw.saturating_add(th.nivcsw.load(Ordering::Relaxed));
+            }
+            total.maxrss_kib = total.maxrss_kib.max((rss.max(1) * 4) as u64);
+            if total.utime_ns == 0 && total.stime_ns == 0 { total.utime_ns = 1_000; }
+            total
+        }
+        -1 => {
+            // RUSAGE_CHILDREN: all waited-for children (recursively)
+            cur.proc.inner.lock().child_rusage
+        }
+        _ => {
+            // RUSAGE_THREAD (who == 1)
+            let (_, rss) = cur.mm_ref().mem_stats();
+            let (ut, st) = cur.split_times_ns();
+            RusageStats {
+                utime_ns: if ut == 0 && st == 0 { 1_000 } else { ut },
+                stime_ns: st,
+                maxrss_kib: (rss.max(1) * 4) as u64,
+                minflt: cur.minflt.load(Ordering::Relaxed),
+                majflt: cur.majflt.load(Ordering::Relaxed),
+                nvcsw: cur.nvcsw.load(Ordering::Relaxed),
+                nivcsw: cur.nivcsw.load(Ordering::Relaxed),
+            }
+        }
+    };
+    uaccess::write(buf, &ru.to_linux_rusage())?;
     Ok(0)
 }
 pub fn sys_getpriority(which: i32, who: i32) -> R {
@@ -703,24 +749,124 @@ pub fn sys_setpriority(which: i32, who: i32, prio: i32) -> R {
     if which < 0 || which > 2 { return Err(EINVAL) }
     let p = if who == 0 { current().proc.clone() } else { process::find_proc(who).ok_or(ESRCH)? };
     let clamped = prio.clamp(-20, 19);
-    if clamped < p.nice.load(Ordering::Relaxed) && current().proc.euid() != 0 { return Err(EACCES) }
+    let cur_nice = p.nice.load(Ordering::Relaxed);
+    if clamped < cur_nice {
+        let cur_proc = &current().proc;
+        let priv_ok = cur_proc.euid() == 0 || (cur_proc.cap_eff() & crate::ns::cap_bit(crate::ns::CAP_SYS_NICE)) != 0;
+        let rlim_nice = cur_proc.inner.lock().rlimits[13].0;
+        let needed = (20 - clamped) as u64;
+        if !priv_ok && needed > rlim_nice {
+            return Err(EACCES);
+        }
+    }
     p.nice.store(clamped, Ordering::Relaxed);
     Ok(0)
 }
 pub fn sys_times(buf: u64) -> R {
     let ticks = crate::time::now() / 10_000_000;
-    if buf != 0 { uaccess::write(buf, &[ticks, 0u64, 0, 0])?; }
+    if buf != 0 {
+        let cur = current();
+        let pi = cur.proc.inner.lock();
+        let mut ut = pi.self_rusage.utime_ns;
+        let mut st = pi.self_rusage.stime_ns;
+        for th in &pi.threads {
+            let (u, s) = th.split_times_ns();
+            ut = ut.saturating_add(u);
+            st = st.saturating_add(s);
+        }
+        let cut = pi.child_rusage.utime_ns;
+        let cst = pi.child_rusage.stime_ns;
+        drop(pi);
+        uaccess::write(buf, &[ut / 10_000_000, st / 10_000_000, cut / 10_000_000, cst / 10_000_000])?;
+    }
     Ok(ticks as i64)
 }
 
 pub fn sys_sched_misc(nr: u64, a: [u64; 6]) -> R {
+    use task::sched::{SCHED_OTHER, SCHED_FIFO, SCHED_RR, SCHED_BATCH, SCHED_IDLE, SCHED_RESET_ON_FORK};
     match nr {
-        142 | 144 => Ok(0),                          // sched_setparam / setscheduler
-        143 => { uaccess::write(a[1], &0i32)?; Ok(0) } // getparam
-        145 => Ok(0),                                // getscheduler: SCHED_OTHER
-        146 => Ok(if a[0] == 1 || a[0] == 2 { 99 } else { 0 }),
-        147 => Ok(if a[0] == 1 || a[0] == 2 { 1 } else { 0 }),
-        148 => { uaccess::write(a[1], &[0i64, 4_000_000])?; Ok(0) }
+        142 => {
+            // sched_setparam(pid, param)
+            let pid = a[0] as i32;
+            if pid < 0 || a[1] == 0 { return Err(EINVAL) }
+            let target = if pid == 0 { current_arc() } else { task::find_task(pid).ok_or(ESRCH)? };
+            let prio: i32 = uaccess::read(a[1])?;
+            let pol = target.sched_policy.load(Ordering::Relaxed);
+            let is_rt = pol == SCHED_FIFO || pol == SCHED_RR;
+            if is_rt {
+                if prio < 1 || prio > 99 { return Err(EINVAL) }
+                let cur_proc = &current().proc;
+                let priv_ok = cur_proc.euid() == 0 || (cur_proc.cap_eff() & crate::ns::cap_bit(crate::ns::CAP_SYS_NICE)) != 0;
+                let rlim_rt = cur_proc.inner.lock().rlimits[14].0;
+                if !priv_ok && (prio as u64) > rlim_rt { return Err(EPERM) }
+                target.rt_prio.store(prio as u8, Ordering::Release);
+            } else {
+                if prio != 0 { return Err(EINVAL) }
+                target.rt_prio.store(0, Ordering::Release);
+            }
+            Ok(0)
+        }
+        144 => {
+            // sched_setscheduler(pid, policy, param)
+            let pid = a[0] as i32;
+            if pid < 0 || a[2] == 0 { return Err(EINVAL) }
+            let raw_pol = a[1] as u32;
+            let reset = (raw_pol & SCHED_RESET_ON_FORK) != 0;
+            let pol_u32 = raw_pol & !SCHED_RESET_ON_FORK;
+            if !matches!(pol_u32, 0 | 1 | 2 | 3 | 5) { return Err(EINVAL) }
+            let pol = pol_u32 as u8;
+            let prio: i32 = uaccess::read(a[2])?;
+            let target = if pid == 0 { current_arc() } else { task::find_task(pid).ok_or(ESRCH)? };
+            let is_rt = pol == SCHED_FIFO || pol == SCHED_RR;
+            if is_rt {
+                if prio < 1 || prio > 99 { return Err(EINVAL) }
+                let cur_proc = &current().proc;
+                let priv_ok = cur_proc.euid() == 0 || (cur_proc.cap_eff() & crate::ns::cap_bit(crate::ns::CAP_SYS_NICE)) != 0;
+                let rlim_rt = cur_proc.inner.lock().rlimits[14].0;
+                if !priv_ok && (prio as u64) > rlim_rt { return Err(EPERM) }
+            } else if prio != 0 {
+                return Err(EINVAL);
+            }
+            target.sched_policy.store(pol, Ordering::Release);
+            target.rt_prio.store(if is_rt { prio as u8 } else { 0 }, Ordering::Release);
+            target.reset_on_fork.store(reset, Ordering::Release);
+            if is_rt {
+                target.rt_period_start.store(0, Ordering::Relaxed);
+                target.rt_runtime_ns.store(0, Ordering::Relaxed);
+            }
+            Ok(0)
+        }
+        143 => {
+            // sched_getparam(pid, param)
+            let pid = a[0] as i32;
+            if pid < 0 || a[1] == 0 { return Err(EINVAL) }
+            let target = if pid == 0 { current_arc() } else { task::find_task(pid).ok_or(ESRCH)? };
+            let prio = target.rt_prio.load(Ordering::Acquire) as i32;
+            uaccess::write(a[1], &prio)?;
+            Ok(0)
+        }
+        145 => {
+            // sched_getscheduler(pid)
+            let pid = a[0] as i32;
+            if pid < 0 { return Err(EINVAL) }
+            let target = if pid == 0 { current_arc() } else { task::find_task(pid).ok_or(ESRCH)? };
+            let mut pol = target.sched_policy.load(Ordering::Acquire) as u32;
+            if target.reset_on_fork.load(Ordering::Acquire) {
+                pol |= SCHED_RESET_ON_FORK;
+            }
+            Ok(pol as i64)
+        }
+        146 => match a[0] as u8 {
+            SCHED_FIFO | SCHED_RR => Ok(99),
+            SCHED_OTHER | SCHED_BATCH | SCHED_IDLE => Ok(0),
+            _ => Err(EINVAL),
+        },
+        147 => match a[0] as u8 {
+            SCHED_FIFO | SCHED_RR => Ok(1),
+            SCHED_OTHER | SCHED_BATCH | SCHED_IDLE => Ok(0),
+            _ => Err(EINVAL),
+        },
+        148 => { uaccess::write(a[1], &[0i64, task::sched::SLICE_NS as i64])?; Ok(0) }
         _ => Err(ENOSYS),
     }
 }

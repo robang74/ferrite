@@ -442,6 +442,9 @@ impl Substream {
             return Ok(());
         }
         if self.is_playback() && rt.silence_size > 0 { self.playback_silence(rt, Some(new)); }
+        if !self.is_playback() && delta > 0 {
+            self.apply_capture_gain(rt, old, new, delta as u64);
+        }
         if in_irq {
             let mut d = new as i64 - rt.hw_ptr_interrupt as i64;
             if d < 0 { d += rt.boundary as i64; }
@@ -461,6 +464,34 @@ impl Substream {
         self.update_state(rt)
     }
     fn update_hw_ptr(&self, rt: &mut Rt) -> KResult<()> { self.update_hw_ptr0(rt, false) }
+
+    /// Apply system-wide microphone capture gain/mute in-place to newly arrived
+    /// capture frames `[old .. new)` before advancing `rt.hw_ptr`.
+    fn apply_capture_gain(&self, rt: &Rt, old: u64, new: u64, delta: u64) {
+        let gain = super::mixer::capture_gain_q16();
+        if gain >= 65_536 || rt.buffer_size == 0 {
+            return;
+        }
+        let Some(ref ring) = rt.ring else { return };
+        let fb = rt.frame_bytes();
+        if fb == 0 { return }
+        let frames = delta.min(rt.buffer_size);
+        let start = if delta >= rt.buffer_size {
+            new % rt.buffer_size
+        } else {
+            old % rt.buffer_size
+        };
+        let first = frames.min(rt.buffer_size - start);
+        if let Some(s) = ring.slice((start as usize) * fb, (first as usize) * fb) {
+            super::mixer::scale_capture_samples(rt.format, s, gain);
+        }
+        let second = frames - first;
+        if second > 0 {
+            if let Some(s) = ring.slice(0, (second as usize) * fb) {
+                super::mixer::scale_capture_samples(rt.format, s, gain);
+            }
+        }
+    }
 
     /// snd_pcm_stop: record the new state now; the driver hears about it in
     /// `flush_stop` (at once for atomic drivers, else from process context).
@@ -1449,10 +1480,6 @@ pub struct PcmFile {
     rdev: u64,
 }
 impl PcmFile {
-    #[allow(dead_code)]
-    pub fn new(sub: Arc<Substream>, rdev: u64) -> Arc<dyn Inode> {
-        Arc::new(PcmFile { subs: alloc::vec![sub], active: SpinLock::new(None), ino: alloc_ino(), rdev })
-    }
     pub fn new_multi(subs: Vec<Arc<Substream>>, rdev: u64) -> Arc<dyn Inode> {
         Arc::new(PcmFile { subs, active: SpinLock::new(None), ino: alloc_ino(), rdev })
     }
@@ -1483,7 +1510,7 @@ impl Inode for PcmFile {
             match wait_until(&[&self.subs[0].open_wq], Some(dl), || {
                 if self.subs.iter().any(|s| !s.opened()) { Some(()) } else { None }
             }) {
-                Err(EINTR) => return Err(EINTR),
+                Err(e) if e == EINTR || e == ERESTARTSYS => return Err(e),
                 _ => {}
             }
         }

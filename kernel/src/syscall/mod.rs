@@ -28,6 +28,7 @@ fn trace_exit(nr: u64, r: &R) {
 #[cold]
 #[inline(never)]
 fn syscall_handler_traced(f: &mut TrapFrame, sw: u8) {
+    task::current().enter_kernel_acct();
     crate::arch::cpu::irq_enable();
     let kstrace = sw & task::SW_KSTRACE != 0;
     let ptrace_sys = sw & task::SW_PTRACE_SYSCALL != 0;
@@ -87,6 +88,7 @@ extern "C" fn syscall_handler(f: &mut TrapFrame) {
     // Fast inline lane for the hottest syscalls so `syscall_handler` needs
     // almost no stack frame or callee-saved spills.
     if nr <= 1 {
+        cur.enter_kernel_acct();
         crate::arch::cpu::irq_enable();
         let r = if nr == 0 {
             fs::sys_read(f.rdi as i32, f.rsi, f.rdx as usize)
@@ -113,6 +115,7 @@ extern "C" fn syscall_handler(f: &mut TrapFrame) {
         task::exit_to_user_fast(f, false, false);
         return;
     }
+    cur.enter_kernel_acct();
     crate::arch::cpu::irq_enable();
     let r = dispatch(f, nr);
     let may_restart = match r {
@@ -251,6 +254,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         160 => sys_prlimit(0, f.rdi as u32, f.rsi, 0),
         161 => sys_chroot(f.rdi),
         162 => { if !crate::fs::ext4::sync_all(false) { crate::nvme::flush_all(); } Ok(0) }
+        164 => sys_settimeofday(f.rdi, f.rsi),
         165 => sys_mount(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
         166 => sys_umount(f.rdi, f.rsi as u32),
         169 => sys_reboot(f.rdi as u32, f.rsi as u32, f.rdx as u32),

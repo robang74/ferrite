@@ -39,24 +39,57 @@ fn calibrate() -> u64 {
         cpu::outb(0x42, count as u8);
         cpu::outb(0x42, (count >> 8) as u8);
         let t0 = rdtsc();
-        while cpu::inb(0x61) & 0x20 == 0 {}
+        let mut guard = 0u32;
+        while cpu::inb(0x61) & 0x20 == 0 && guard < 2_000_000 { guard += 1; cpu::pause(); }
         let t1 = rdtsc();
         cpu::outb(0x61, p61);
         (t1 - t0) / 10
     }
 }
 
+static CMOS_LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
+
 fn cmos(reg: u8) -> u8 { unsafe { cpu::outb(0x70, reg); cpu::inb(0x71) } }
-fn read_rtc() -> u64 {
-    while cmos(0x0a) & 0x80 != 0 {}
+fn cmos_write(reg: u8, val: u8) { unsafe { cpu::outb(0x70, reg); cpu::outb(0x71, val); } }
+
+fn read_rtc_raw() -> (u8, u8, u8, u8, u8, u8, u8) {
+    // Bounded wait on RTC Update-In-Progress bit (~2 ms max on real hardware).
+    for _ in 0..100_000 {
+        if cmos(0x0a) & 0x80 == 0 { break }
+        cpu::pause();
+    }
+    let s = cmos(0);
+    let m = cmos(2);
+    let h = cmos(4);
+    let d = cmos(7);
+    let mo = cmos(8);
+    let y = cmos(9);
     let b = cmos(0x0b);
+    (s, m, h, d, mo, y, b)
+}
+
+fn read_rtc() -> u64 {
+    let _g = CMOS_LOCK.lock();
+    let mut prev = read_rtc_raw();
+    for _ in 0..8 {
+        let cur = read_rtc_raw();
+        if cur == prev { break }
+        prev = cur;
+    }
+    let (rs, rm, rh, rd, rmo, ry, b) = prev;
     let bcd = |v: u8| if b & 4 == 0 { (v & 0xf) + (v >> 4) * 10 } else { v };
-    let s = bcd(cmos(0)) as u64;
-    let m = bcd(cmos(2)) as u64;
-    let h = bcd(cmos(4) & 0x7f) as u64;
-    let d = bcd(cmos(7)) as u64;
-    let mo = bcd(cmos(8)) as u64;
-    let y = bcd(cmos(9)) as u64 + 2000;
+    let s = bcd(rs) as u64;
+    let m = bcd(rm) as u64;
+    let mut h = bcd(rh & 0x7f) as u64;
+    // Handle 12-hour RTC mode (bit 1 of reg 0x0b == 0 -> bit 7 of hour is PM)
+    if (b & 2) == 0 {
+        let pm = (rh & 0x80) != 0;
+        if pm && h < 12 { h += 12; }
+        else if !pm && h == 12 { h = 0; }
+    }
+    let d = (bcd(rd) as u64).clamp(1, 31);
+    let mo = (bcd(rmo) as u64).clamp(1, 12);
+    let y = bcd(ry) as u64 + 2000;
     // days from civil (Howard Hinnant)
     let (y2, m2) = if mo <= 2 { (y - 1, mo + 9) } else { (y, mo - 3) };
     let era = y2 / 400;
@@ -65,6 +98,50 @@ fn read_rtc() -> u64 {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
     days * 86400 + h * 3600 + m * 60 + s
+}
+
+/// Write UTC Unix timestamp back to the PC CMOS RTC so NTP/clock updates persist across reboots.
+fn write_rtc(unix_sec: u64) {
+    let _g = CMOS_LOCK.lock();
+    let days = (unix_sec / 86400) as i64;
+    let rem = unix_sec % 86400;
+    let h = (rem / 3600) as u8;
+    let m = ((rem % 3600) / 60) as u8;
+    let s = (rem % 60) as u8;
+
+    // civil from days (Howard Hinnant)
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
+    if mo <= 2 { y += 1; }
+    if y < 2000 || y > 2099 { return }
+    let yr = (y - 2000) as u8;
+
+    let b = cmos(0x0b);
+    let enc = |v: u8| if b & 4 == 0 { ((v / 10) << 4) | (v % 10) } else { v };
+    let h_enc = if (b & 2) == 0 {
+        let pm = h >= 12;
+        let h12 = match h % 12 { 0 => 12, x => x };
+        enc(h12) | if pm { 0x80 } else { 0 }
+    } else {
+        enc(h)
+    };
+
+    // Pause RTC updates (bit 7 of reg 0x0b = SET) while writing all fields atomically
+    cmos_write(0x0b, b | 0x80);
+    cmos_write(0x00, enc(s));
+    cmos_write(0x02, enc(m));
+    cmos_write(0x04, h_enc);
+    cmos_write(0x07, enc(d));
+    cmos_write(0x08, enc(mo));
+    cmos_write(0x09, enc(yr));
+    cmos_write(0x0b, b & !0x80);
 }
 
 pub fn init() {
@@ -90,6 +167,7 @@ pub fn realtime() -> u64 {
 }
 pub fn set_realtime(ns: u64) {
     REALTIME_ADJ.store(ns.wrapping_sub(BOOT_EPOCH_NS.load(Ordering::Relaxed)).wrapping_sub(now()), Ordering::Relaxed);
+    write_rtc(ns / 1_000_000_000);
     crate::vdso::update();
 }
 pub fn tsc0() -> u64 { TSC0.load(Ordering::Relaxed) }
@@ -98,7 +176,7 @@ pub fn boot_epoch_ns() -> u64 { BOOT_EPOCH_NS.load(Ordering::Relaxed).wrapping_a
 
 // ---- timers (global timer wheel on CPU 0, per-CPU preemption slices on every CPU) ----
 
-use crate::sync::lock_order::{LockBefore, LockToken, NetLevel, OrderedSpinLock, TimerLevel};
+use crate::sync::lock_order::{LockBefore, LockToken, OrderedSpinLock, TimerLevel};
 
 pub type TimerKey = (u64, u64);
 struct Timers { map: BTreeMap<TimerKey, Box<dyn FnOnce() + Send>>, seq: u64, net: u64 }
@@ -130,7 +208,11 @@ pub fn add_timer(deadline_ns: u64, f: Box<dyn FnOnce() + Send>) -> TimerKey {
 pub fn cancel_timer(k: TimerKey) -> bool {
     let mut tok = LockToken::unlocked();
     let (mut t, _tok) = TIMERS.lock(&mut tok);
-    t.map.remove(&k).is_some()
+    let removed = t.map.remove(&k).is_some();
+    if removed {
+        update_global_next(&t);
+    }
+    removed
 }
 
 /// The network stack's next timer (one persistent deadline, u64::MAX = none).
@@ -140,10 +222,6 @@ pub fn set_net_deadline_with<L: LockBefore<TimerLevel>>(tok: &mut LockToken<L>, 
     let (mut t, _tok) = TIMERS.lock(tok);
     t.net = ns;
     update_global_next(&t);
-}
-pub fn set_net_deadline(ns: u64) {
-    let mut net_tok = LockToken::<NetLevel>::at_level();
-    set_net_deadline_with(&mut net_tok, ns);
 }
 
 /// Preemption slice on the current CPU: request a tick at `ns` (u64::MAX = none).
@@ -555,13 +633,7 @@ pub fn timer_irq(from_idle: bool, from_user: bool) {
         ACCT_SYS
     };
     pc.acct_state.store(cur_state, Ordering::Relaxed);
-    let dt = charge_acct(pc, now, cur_state);
-    if dt > 0 && cur_state == ACCT_SYS && pc.current != 0 && pc.current != pc.idle {
-        let cur = unsafe { &*(pc.current as *const crate::task::Task) };
-        if cur.tid != 0 {
-            cur.stime_ns.fetch_add(dt, Ordering::Relaxed);
-        }
-    }
+    let _ = charge_acct(pc, now, cur_state);
     if pc.cpu_id == 0 {
         update_loadavg(now);
         crate::vdso::tick(now);

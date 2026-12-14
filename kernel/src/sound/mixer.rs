@@ -83,6 +83,9 @@ static TARGET_GEN: AtomicUsize = AtomicUsize::new(0);
 /// Master playback volume (`0..=100` percent) and mute flag for `FerriteMix`.
 static MASTER_VOL: AtomicUsize = AtomicUsize::new(100);
 static MASTER_MUTED: AtomicBool = AtomicBool::new(false);
+/// System-wide microphone capture volume (`0..=100` percent) and mute flag.
+static CAPTURE_VOL: AtomicUsize = AtomicUsize::new(100);
+static CAPTURE_MUTED: AtomicBool = AtomicBool::new(false);
 
 pub fn master_volume() -> u32 {
     MASTER_VOL.load(Ordering::Acquire).min(100) as u32
@@ -100,19 +103,89 @@ pub fn set_master_muted(muted: bool) {
     MASTER_MUTED.store(muted, Ordering::Release);
 }
 
-/// Convert master percentage (`0..=100`) and mute flag to Q16 linear gain (`0..=65536`)
-/// using a natural perceptual quadratic taper (`(pct/100)^2`).
-fn master_gain_q16() -> u32 {
-    if MASTER_MUTED.load(Ordering::Acquire) {
-        return 0;
-    }
-    let pct = MASTER_VOL.load(Ordering::Acquire).min(100) as u64;
-    if pct == 0 {
+pub fn capture_volume() -> u32 {
+    CAPTURE_VOL.load(Ordering::Acquire).min(100) as u32
+}
+
+pub fn set_capture_volume(pct: u32) {
+    CAPTURE_VOL.store(pct.min(100) as usize, Ordering::Release);
+}
+
+pub fn capture_muted() -> bool {
+    CAPTURE_MUTED.load(Ordering::Acquire)
+}
+
+pub fn set_capture_muted(muted: bool) {
+    CAPTURE_MUTED.store(muted, Ordering::Release);
+}
+
+fn pct_to_gain_q16(pct: u32, muted: bool) -> u32 {
+    if muted || pct == 0 {
         0
     } else if pct >= 100 {
         65_536
     } else {
-        ((pct * pct * 65_536 + 5_000) / 10_000) as u32
+        let p = pct as u64;
+        ((p * p * 65_536 + 5_000) / 10_000) as u32
+    }
+}
+
+/// Convert master percentage (`0..=100`) and mute flag to Q16 linear gain (`0..=65536`)
+/// using a natural perceptual quadratic taper (`(pct/100)^2`).
+fn master_gain_q16() -> u32 {
+    pct_to_gain_q16(master_volume(), master_muted())
+}
+
+/// Convert capture percentage (`0..=100`) and mute flag to Q16 linear gain (`0..=65536`).
+pub fn capture_gain_q16() -> u32 {
+    pct_to_gain_q16(capture_volume(), capture_muted())
+}
+
+/// Apply software capture gain/mute in-place to newly arrived PCM capture bytes.
+pub fn scale_capture_samples(format: u32, buf: &mut [u8], gain_q16: u32) {
+    if gain_q16 >= 65_536 {
+        return;
+    }
+    if gain_q16 == 0 {
+        buf.fill(0);
+        return;
+    }
+    let gain = gain_q16 as i64;
+    match format {
+        FORMAT_S16_LE => {
+            for c in buf.chunks_exact_mut(2) {
+                let s = i16::from_le_bytes([c[0], c[1]]) as i64;
+                let out = ((s * gain) >> 16).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                c.copy_from_slice(&out.to_le_bytes());
+            }
+        }
+        FORMAT_S32_LE => {
+            for c in buf.chunks_exact_mut(4) {
+                let s = i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i64;
+                let out = ((s * gain) >> 16).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                c.copy_from_slice(&out.to_le_bytes());
+            }
+        }
+        6 => {
+            // FORMAT_S24_LE (24-bit signed in 32-bit LE container)
+            for c in buf.chunks_exact_mut(4) {
+                let raw = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                let s = ((raw << 8) >> 8) as i64;
+                let out = ((s * gain) >> 16).clamp(-8_388_608, 8_388_607) as i32;
+                c.copy_from_slice(&(out & 0x00ff_ffff).to_le_bytes());
+            }
+        }
+        32 => {
+            // FORMAT_S24_3LE (packed 24-bit signed LE)
+            for c in buf.chunks_exact_mut(3) {
+                let s = ((c[0] as i32) | ((c[1] as i32) << 8) | (((c[2] as i8) as i32) << 16)) as i64;
+                let out = ((s * gain) >> 16).clamp(-8_388_608, 8_388_607) as i32;
+                c[0] = out as u8;
+                c[1] = (out >> 8) as u8;
+                c[2] = (out >> 16) as u8;
+            }
+        }
+        _ => {}
     }
 }
 
@@ -532,6 +605,74 @@ impl Inode for MixTargetFile {
     fn as_any(&self) -> &dyn Any { self }
 }
 
+fn format_volume_read(off: u64, buf: &mut IoBuf, vol: u32, muted: bool) -> KResult<usize> {
+    let s = if muted {
+        format!("{} muted\n", vol)
+    } else {
+        format!("{}\n", vol)
+    };
+    let b = s.as_bytes();
+    if off as usize >= b.len() { return Ok(0) }
+    let slice = &b[off as usize..];
+    let n = slice.len().min(buf.len());
+    buf.put(0, &slice[..n])?;
+    Ok(n)
+}
+
+fn apply_volume_write(
+    src: &IoSrc,
+    get_vol: fn() -> u32,
+    set_vol: fn(u32),
+    get_muted: fn() -> bool,
+    set_muted: fn(bool),
+) -> KResult<usize> {
+    let mut raw = [0u8; 64];
+    let n = src.len().min(raw.len());
+    src.get(0, &mut raw[..n])?;
+    let text = core::str::from_utf8(&raw[..n]).map_err(|_| EINVAL)?.trim();
+    if text.is_empty() {
+        return Ok(n);
+    }
+    let mut parts = text.split_whitespace();
+    let first = parts.next().ok_or(EINVAL)?;
+    if first.eq_ignore_ascii_case("mute") || first.eq_ignore_ascii_case("off") {
+        set_muted(true);
+        return Ok(n);
+    }
+    if first.eq_ignore_ascii_case("unmute") || first.eq_ignore_ascii_case("on") {
+        set_muted(false);
+        return Ok(n);
+    }
+    if first.eq_ignore_ascii_case("toggle") {
+        set_muted(!get_muted());
+        return Ok(n);
+    }
+    let next_vol = if let Some(rest) = first.strip_prefix('+') {
+        let delta: u32 = rest.trim_end_matches('%').parse().map_err(|_| EINVAL)?;
+        get_vol().saturating_add(delta).min(100)
+    } else if let Some(rest) = first.strip_prefix('-') {
+        let delta: u32 = rest.trim_end_matches('%').parse().map_err(|_| EINVAL)?;
+        get_vol().saturating_sub(delta)
+    } else {
+        let v: u32 = first.trim_end_matches('%').parse().map_err(|_| EINVAL)?;
+        v.min(100)
+    };
+    set_vol(next_vol);
+    if let Some(flag) = parts.next() {
+        if flag.eq_ignore_ascii_case("mute")
+            || flag.eq_ignore_ascii_case("muted")
+            || flag.eq_ignore_ascii_case("off")
+        {
+            set_muted(true);
+        } else if flag.eq_ignore_ascii_case("unmute") || flag.eq_ignore_ascii_case("on") {
+            set_muted(false);
+        }
+    } else {
+        set_muted(false);
+    }
+    Ok(n)
+}
+
 /// Writable `/proc/asound/mix_volume` (`"<0..100> [muted]"`, `"mute"`, `"unmute"`, `"toggle"`, `"+N"`, `"-N"`).
 struct MixVolumeFile {
     ino: u64,
@@ -543,66 +684,30 @@ impl Inode for MixVolumeFile {
     }
     fn kind(&self) -> u32 { S_IFREG }
     fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
-        let vol = master_volume();
-        let muted = master_muted();
-        let s = if muted {
-            format!("{} muted\n", vol)
-        } else {
-            format!("{}\n", vol)
-        };
-        let b = s.as_bytes();
-        if off as usize >= b.len() { return Ok(0) }
-        let slice = &b[off as usize..];
-        let n = slice.len().min(buf.len());
-        buf.put(0, &slice[..n])?;
-        Ok(n)
+        format_volume_read(off, buf, master_volume(), master_muted())
     }
     fn write_at(&self, _off: u64, src: &IoSrc, _f: Option<&File>) -> KResult<usize> {
-        let mut raw = [0u8; 64];
-        let n = src.len().min(raw.len());
-        src.get(0, &mut raw[..n])?;
-        let text = core::str::from_utf8(&raw[..n]).map_err(|_| EINVAL)?.trim();
-        if text.is_empty() {
-            return Ok(n);
-        }
-        let mut parts = text.split_whitespace();
-        let first = parts.next().ok_or(EINVAL)?;
-        if first.eq_ignore_ascii_case("mute") || first.eq_ignore_ascii_case("off") {
-            set_master_muted(true);
-            return Ok(n);
-        }
-        if first.eq_ignore_ascii_case("unmute") || first.eq_ignore_ascii_case("on") {
-            set_master_muted(false);
-            return Ok(n);
-        }
-        if first.eq_ignore_ascii_case("toggle") {
-            set_master_muted(!master_muted());
-            return Ok(n);
-        }
-        let next_vol = if let Some(rest) = first.strip_prefix('+') {
-            let delta: u32 = rest.trim_end_matches('%').parse().map_err(|_| EINVAL)?;
-            master_volume().saturating_add(delta).min(100)
-        } else if let Some(rest) = first.strip_prefix('-') {
-            let delta: u32 = rest.trim_end_matches('%').parse().map_err(|_| EINVAL)?;
-            master_volume().saturating_sub(delta)
-        } else {
-            let v: u32 = first.trim_end_matches('%').parse().map_err(|_| EINVAL)?;
-            v.min(100)
-        };
-        set_master_volume(next_vol);
-        if let Some(flag) = parts.next() {
-            if flag.eq_ignore_ascii_case("mute")
-                || flag.eq_ignore_ascii_case("muted")
-                || flag.eq_ignore_ascii_case("off")
-            {
-                set_master_muted(true);
-            } else if flag.eq_ignore_ascii_case("unmute") || flag.eq_ignore_ascii_case("on") {
-                set_master_muted(false);
-            }
-        } else {
-            set_master_muted(false);
-        }
-        Ok(n)
+        apply_volume_write(src, master_volume, set_master_volume, master_muted, set_master_muted)
+    }
+    fn truncate(&self, _size: u64) -> KResult<()> { Ok(()) }
+    fn as_any(&self) -> &dyn Any { self }
+}
+
+/// Writable `/proc/asound/mic_volume` (`"<0..100> [muted]"`, `"mute"`, `"unmute"`, `"toggle"`, `"+N"`, `"-N"`).
+struct MicVolumeFile {
+    ino: u64,
+}
+
+impl Inode for MicVolumeFile {
+    fn stat(&self) -> Stat {
+        Stat { dev: 4, ino: self.ino, mode: S_IFREG | 0o666, nlink: 1, blksize: 4096, ..Default::default() }
+    }
+    fn kind(&self) -> u32 { S_IFREG }
+    fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
+        format_volume_read(off, buf, capture_volume(), capture_muted())
+    }
+    fn write_at(&self, _off: u64, src: &IoSrc, _f: Option<&File>) -> KResult<usize> {
+        apply_volume_write(src, capture_volume, set_capture_volume, capture_muted, set_capture_muted)
     }
     fn truncate(&self, _size: u64) -> KResult<()> { Ok(()) }
     fn as_any(&self) -> &dyn Any { self }
@@ -655,4 +760,5 @@ pub fn init() {
     });
     super::register_asound_entry(b"mix_target", Arc::new(MixTargetFile { ino: alloc_ino() }));
     super::register_asound_entry(b"mix_volume", Arc::new(MixVolumeFile { ino: alloc_ino() }));
+    super::register_asound_entry(b"mic_volume", Arc::new(MicVolumeFile { ino: alloc_ino() }));
 }

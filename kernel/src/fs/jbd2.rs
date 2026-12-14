@@ -129,11 +129,6 @@ impl Journal {
         self.read_fs_block(p, dst)
     }
 
-    fn write_jblk(&self, jblk: u32, src: &[u8]) -> KResult<()> {
-        let p = self.map_jblk(jblk)?;
-        self.write_fs_block(p, src)
-    }
-
     fn write_jblk_fua(&self, jblk: u32, src: &[u8]) -> KResult<()> {
         let p = self.map_jblk(jblk)?;
         let dev_bs = self.dev.block_size() as u64;

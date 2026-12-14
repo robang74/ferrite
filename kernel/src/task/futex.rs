@@ -2,14 +2,22 @@
 //! Zero global waitqueue lock: `futex::wake` wakes waiting tasks directly via `sched::wake`.
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::errno::*;
 use crate::mm::{paging, uaccess};
 use crate::sync::{CachePadded, RawSpinLock};
 use super::wait::wait_until;
 use super::*;
 
-struct Waiter { task: Arc<Task>, bitset: u32, woken: AtomicBool }
+struct Waiter {
+    task: Arc<Task>,
+    bitset: u32,
+    woken: AtomicBool,
+    // Current (key.0, key.1) in BUCKETS; updated under both bucket locks by `requeue()`
+    // so timeout/signal cleanup always removes from the waiter's actual bucket.
+    cur_key_a: AtomicU64,
+    cur_key_b: AtomicU64,
+}
 
 const NBUCKETS: usize = 64;
 type Bucket = Vec<((u64, u64), Vec<Arc<Waiter>>)>;
@@ -41,9 +49,8 @@ fn key(addr: u64, private: bool) -> KResult<(u64, u64)> {
     let _ = uaccess::read::<u32>(addr)?; // fault it in
     let mm = cur.mm_ref();
     let _g = mm.inner.read();
-    let pte = paging::walk(mm.pml4, addr & !4095, false).ok_or(EFAULT)?;
-    if *pte & paging::P == 0 { return Err(EFAULT) }
-    Ok((0, (*pte & paging::ADDR_MASK) | (addr & 4095)))
+    let pa = paging::translate_phys(mm.pml4, addr).ok_or(EFAULT)?;
+    Ok((0, pa))
 }
 
 pub fn wait(addr: u64, val: u32, deadline: Option<u64>, bitset: u32, private: bool) -> KResult<i64> {
@@ -51,7 +58,13 @@ pub fn wait(addr: u64, val: u32, deadline: Option<u64>, bitset: u32, private: bo
     let k = key(addr, private)?;
     // Pre-fault `addr` outside bucket lock so #PF/mm.inner cannot nest under it.
     let _ = uaccess::read::<u32>(addr)?;
-    let w = Arc::new(Waiter { task: current_arc(), bitset, woken: AtomicBool::new(false) });
+    let w = Arc::new(Waiter {
+        task: current_arc(),
+        bitset,
+        woken: AtomicBool::new(false),
+        cur_key_a: AtomicU64::new(k.0),
+        cur_key_b: AtomicU64::new(k.1),
+    });
     let bi = bucket_idx(k);
     loop {
         let mut faulted = false;
@@ -74,10 +87,21 @@ pub fn wait(addr: u64, val: u32, deadline: Option<u64>, bitset: u32, private: bo
     // No shared WaitQueue needed: `wake_key` wakes `w.task` directly via `sched::wake`.
     let r = wait_until(&[], deadline, || if w.woken.load(Ordering::Acquire) { Some(()) } else { None });
     if r.is_err() {
-        let mut b = BUCKETS[bi].0.lock();
-        if let Some(pos) = b.iter().position(|(ek, _)| *ek == k) {
-            b[pos].1.retain(|x| !Arc::ptr_eq(x, &w));
-            if b[pos].1.is_empty() { b.swap_remove(pos); }
+        // Loop in case a concurrent `requeue()` moved `w` to another bucket between reading
+        // `cur_key` and acquiring its bucket lock.
+        loop {
+            let ck = (w.cur_key_a.load(Ordering::Acquire), w.cur_key_b.load(Ordering::Acquire));
+            let cbi = bucket_idx(ck);
+            let mut b = BUCKETS[cbi].0.lock();
+            let ck2 = (w.cur_key_a.load(Ordering::Acquire), w.cur_key_b.load(Ordering::Acquire));
+            if ck2 != ck {
+                continue;
+            }
+            if let Some(pos) = b.iter().position(|(ek, _)| *ek == ck) {
+                b[pos].1.retain(|x| !Arc::ptr_eq(x, &w));
+                if b[pos].1.is_empty() { b.swap_remove(pos); }
+            }
+            break;
         }
         if w.woken.load(Ordering::Acquire) { return Ok(0) }
     }
@@ -171,6 +195,10 @@ pub fn requeue(addr: u64, n_wake: u32, n_requeue: u32, addr2: u64, cmp: Option<u
                 }
                 moved_cnt = moved.len();
                 if moved_cnt > 0 {
+                    for w in &moved {
+                        w.cur_key_a.store(k2.0, Ordering::Release);
+                        w.cur_key_b.store(k2.1, Ordering::Release);
+                    }
                     if let Some(pos) = b.iter().position(|(ek, _)| *ek == k2) {
                         b[pos].1.extend(moved);
                     } else {
@@ -204,6 +232,10 @@ pub fn requeue(addr: u64, n_wake: u32, n_requeue: u32, addr2: u64, cmp: Option<u
                 }
                 moved_cnt = moved.len();
                 if moved_cnt > 0 {
+                    for w in &moved {
+                        w.cur_key_a.store(k2.0, Ordering::Release);
+                        w.cur_key_b.store(k2.1, Ordering::Release);
+                    }
                     if let Some(pos) = b2.iter().position(|(ek, _)| *ek == k2) {
                         b2[pos].1.extend(moved);
                     } else {

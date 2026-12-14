@@ -12,6 +12,43 @@ use super::signal::{self, SigAction};
 use super::wait::{wait_uninterruptible, wait_until, WaitQueue};
 use super::*;
 
+#[derive(Clone, Copy, Default)]
+pub struct RusageStats {
+    pub utime_ns: u64,
+    pub stime_ns: u64,
+    pub maxrss_kib: u64,
+    pub minflt: u64,
+    pub majflt: u64,
+    pub nvcsw: u64,
+    pub nivcsw: u64,
+}
+
+impl RusageStats {
+    pub fn add(&mut self, other: &Self) {
+        self.utime_ns = self.utime_ns.saturating_add(other.utime_ns);
+        self.stime_ns = self.stime_ns.saturating_add(other.stime_ns);
+        self.maxrss_kib = self.maxrss_kib.max(other.maxrss_kib);
+        self.minflt = self.minflt.saturating_add(other.minflt);
+        self.majflt = self.majflt.saturating_add(other.majflt);
+        self.nvcsw = self.nvcsw.saturating_add(other.nvcsw);
+        self.nivcsw = self.nivcsw.saturating_add(other.nivcsw);
+    }
+
+    pub fn to_linux_rusage(&self) -> [u64; 18] {
+        let mut b = [0u64; 18];
+        b[0] = self.utime_ns / 1_000_000_000;
+        b[1] = (self.utime_ns / 1_000) % 1_000_000;
+        b[2] = self.stime_ns / 1_000_000_000;
+        b[3] = (self.stime_ns / 1_000) % 1_000_000;
+        b[4] = self.maxrss_kib;
+        b[8] = self.minflt;
+        b[9] = self.majflt;
+        b[16] = self.nvcsw;
+        b[17] = self.nivcsw;
+        b
+    }
+}
+
 pub struct ProcInner {
     pub parent: Weak<Process>,
     pub children: Vec<Arc<Process>>,
@@ -28,7 +65,8 @@ pub struct ProcInner {
     pub groups: Vec<u32>,
     pub stop_report: Option<i32>,   // pending WUNTRACED/WCONTINUED status
     pub rlimits: [(u64, u64); 16],
-    pub cutime: u64,
+    pub self_rusage: RusageStats,
+    pub child_rusage: RusageStats,
     /// Controlling terminal (what /dev/tty opens), set by TIOCSCTTY.
     pub ctty: Option<crate::tty::Ctty>,
     pub dumpable: u8,
@@ -131,7 +169,7 @@ impl Process {
             inner: SpinLock::new(ProcInner {
                 parent, children: Vec::new(), threads: Vec::new(), tracees: Vec::new(), tracee_exits: Vec::new(), pgid, sid, exit_status: None, exit_signal: 17,
                 group_exiting: None, creds: Creds::default(), groups: Vec::new(), stop_report: None,
-                rlimits: default_rlimits(), cutime: 0, ctty: None, dumpable: 1, pdeathsig: 0, subreaper: false,
+                rlimits: default_rlimits(), self_rusage: RusageStats::default(), child_rusage: RusageStats::default(), ctty: None, dumpable: 1, pdeathsig: 0, subreaper: false,
             }),
             child_wq: WaitQueue::new(),
             exit_wq: Arc::new(WaitQueue::new()),
@@ -375,7 +413,9 @@ pub fn clone(f: &mut TrapFrame, a: CloneArgs) -> KResult<i32> {
             p.set_euid(child_user_ns.from_kuid(child_creds.euid));
             p.set_cap_eff(child_creds.cap_effective);
             p.set_fsize_limit(rl[1].0);
-            p.nice.store(cur.proc.nice.load(Ordering::Relaxed), Ordering::Relaxed);
+            let cur_nice = cur.proc.nice.load(Ordering::Relaxed);
+            let child_nice = if cur.reset_on_fork.load(Ordering::Relaxed) { cur_nice.max(0) } else { cur_nice };
+            p.nice.store(child_nice, Ordering::Relaxed);
         }
         *p.sigactions.lock() = *cur.proc.sigactions.lock();
         if let Some(par) = parent.upgrade() { par.inner.lock().children.push(p.clone()); }
@@ -383,6 +423,14 @@ pub fn clone(f: &mut TrapFrame, a: CloneArgs) -> KResult<i32> {
     };
     let t = Task::new_uninit_fpu_ns(tid, vtid, ns_chain, proc.clone(), mm, files, fs, child_ns);
     t.cpu_affinity.store(cur.cpu_affinity.load(Ordering::Relaxed), Ordering::Relaxed);
+    if fl & CLONE_THREAD != 0 {
+        t.sched_policy.store(cur.sched_policy.load(Ordering::Relaxed), Ordering::Relaxed);
+        t.rt_prio.store(cur.rt_prio.load(Ordering::Relaxed), Ordering::Relaxed);
+        t.reset_on_fork.store(cur.reset_on_fork.load(Ordering::Relaxed), Ordering::Relaxed);
+    } else if !cur.reset_on_fork.load(Ordering::Relaxed) {
+        t.sched_policy.store(cur.sched_policy.load(Ordering::Relaxed), Ordering::Relaxed);
+        t.rt_prio.store(cur.rt_prio.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
     if fl & CLONE_FILES != 0 { t.files_shared.store(true, Ordering::Release); }
     if fl & CLONE_FS != 0 { t.fs_shared.store(true, Ordering::Release); }
     {
@@ -574,11 +622,28 @@ pub fn exit_thread_with_frame(status: i32, f: Option<&mut TrapFrame>) -> ! {
     }
     super::futex::exit_robust_list(&cur);
     let proc = cur.proc.clone();
+    let (ut, st) = cur.split_times_ns();
+    let th_minflt = cur.minflt.load(Ordering::Relaxed);
+    let th_majflt = cur.majflt.load(Ordering::Relaxed);
+    let th_nvcsw = cur.nvcsw.load(Ordering::Relaxed);
+    let th_nivcsw = cur.nivcsw.load(Ordering::Relaxed);
     let last = {
         let mut pi = proc.inner.lock();
+        pi.self_rusage.utime_ns = pi.self_rusage.utime_ns.saturating_add(ut);
+        pi.self_rusage.stime_ns = pi.self_rusage.stime_ns.saturating_add(st);
+        pi.self_rusage.minflt = pi.self_rusage.minflt.saturating_add(th_minflt);
+        pi.self_rusage.majflt = pi.self_rusage.majflt.saturating_add(th_majflt);
+        pi.self_rusage.nvcsw = pi.self_rusage.nvcsw.saturating_add(th_nvcsw);
+        pi.self_rusage.nivcsw = pi.self_rusage.nivcsw.saturating_add(th_nivcsw);
         pi.threads.retain(|t| !Arc::ptr_eq(t, &cur));
         pi.threads.is_empty()
     };
+    if last {
+        let (_, rss_pages) = cur.mm_ref().mem_stats();
+        let rss_kib = (rss_pages as u64) * 4;
+        let mut pi = proc.inner.lock();
+        pi.self_rusage.maxrss_kib = pi.self_rusage.maxrss_kib.max(rss_kib);
+    }
     // drop resources we can release now (reuse shared empty FdTable to avoid heap alloc on exit)
     let empty_fdt = EMPTY_FDT.try_get().cloned().unwrap_or_else(|| {
         let f = Arc::new(LazyBrRwLock::new(FdTable::new()));
@@ -748,8 +813,8 @@ pub const WCLONE: u32 = 0x8000_0000;
 
 pub enum WaitTarget { Any, Pid(i32), Pgid(i32) }
 
-/// Returns (pid, status, child) of a waited child or 0 with WNOHANG.
-pub fn wait(target: WaitTarget, options: u32) -> KResult<(i32, i32, Option<(u64, u64)>)> {
+/// Returns (pid, status, rusage) of a waited child or 0 with WNOHANG.
+pub fn wait(target: WaitTarget, options: u32) -> KResult<(i32, i32, Option<RusageStats>)> {
     let cur = current_arc();
     let me = cur.proc.clone();
     wait_until(&[&me.child_wq], None, || {
@@ -795,9 +860,17 @@ pub fn wait(target: WaitTarget, options: u32) -> KResult<(i32, i32, Option<(u64,
                 PROCS.lock().remove(&c.pid);
                 c
             };
-            let cut = c.inner.lock().cutime;
-            mi.cutime += cut;
-            return Some(Ok((c.pid_in_ns(&me.pid_ns), st, Some((cut, 0)))));
+            let mut ru = {
+                let ci = c.inner.lock();
+                let mut total = ci.self_rusage;
+                total.add(&ci.child_rusage);
+                total
+            };
+            if ru.maxrss_kib == 0 { ru.maxrss_kib = 4; }
+            if options & WNOWAIT == 0 {
+                mi.child_rusage.add(&ru);
+            }
+            return Some(Ok((c.pid_in_ns(&me.pid_ns), st, Some(ru))));
         }
         if !found_any { return Some(Err(ECHILD)) }
         if options & WNOHANG != 0 { return Some(Ok((0, 0, None))) }

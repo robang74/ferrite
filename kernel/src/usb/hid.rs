@@ -152,7 +152,10 @@ fn on_hid_report(slot: u8, dci: u8, data: &[u8]) {
         grabbed = h.dev.grabbed();
         match &mut h.kind {
             HidKind::Keyboard { prev, caps } => {
-                if data.len() < 8 { return }
+                // USB HID 1.11 §B.1 Boot Keyboard report is always exactly 8 bytes
+                // with reserved byte data[1] == 0. Rejecting malformed/vendor/sleep
+                // reports prevents phantom modifier presses (e.g. Razer idle reports).
+                if data.len() != 8 || data[1] != 0 { return }
                 let mut cur = [0u8; 8];
                 cur.copy_from_slice(&data[..8]);
                 if cur[2] == 1 && cur[3] == 1 { return }
@@ -252,6 +255,12 @@ pub fn attach(
     max_pkt: u16,
     interval: u8,
 ) {
+    if protocol == 1 && subclass != 1 {
+        // Non-boot HID interfaces with protocol=1 (e.g. Razer mouse dock/dongle
+        // vendor/status interfaces) emit non-boot report-ID packets, not 8-byte
+        // Boot Keyboard reports. Do not bind them as Boot Keyboards.
+        return;
+    }
     if protocol != 1 && protocol != 2 && (protocol != 0 || hid_rlen == 0) { return }
     let ep_num = ep_addr & 0x0f;
     let dci = ep_num * 2 + 1; // Interrupt IN
@@ -344,4 +353,38 @@ pub fn attach(
     let dev = input::register(idev);
     HIDS.lock().push(HidInst { slot, dci, dev, kind });
     xhci.start_intr_in(slot, dci, xfer_len, on_hid_report);
+}
+
+/// Remove any HID instances associated with a hot-unplugged USB slot,
+/// cleanly releasing any held keys so modifiers never stay stuck.
+pub fn disconnect(slot: u8) {
+    let mut hids = HIDS.lock();
+    for h in hids.iter_mut() {
+        if h.slot != slot {
+            continue;
+        }
+        if let HidKind::Keyboard { prev, .. } = &mut h.kind {
+            let mut changed = false;
+            for bit in 0..8 {
+                if prev[0] & (1 << bit) != 0 {
+                    h.dev.push(EV_KEY, MOD_KEYS[bit], 0);
+                    changed = true;
+                }
+            }
+            for &old_k in &prev[2..8] {
+                if old_k >= 4 && (old_k as usize) < HID_TO_KEY.len() {
+                    let code = HID_TO_KEY[old_k as usize];
+                    if code != 0 {
+                        h.dev.push(EV_KEY, code, 0);
+                        changed = true;
+                    }
+                }
+            }
+            *prev = [0; 8];
+            if changed {
+                h.dev.sync();
+            }
+        }
+    }
+    hids.retain(|h| h.slot != slot);
 }

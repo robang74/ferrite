@@ -290,13 +290,21 @@ pub fn sys_pipe2(fds: u64, flags: u32) -> R {
     let a = t.alloc(r, flags & O_CLOEXEC != 0)?;
     let b = match t.alloc(w, flags & O_CLOEXEC != 0) {
         Ok(b) => b,
-        Err(e) => { let _ = t.close(a); return Err(e) }
+        Err(e) => {
+            let ca = t.close(a);
+            drop(t);
+            drop(ca);
+            return Err(e);
+        }
     };
     drop(t);
     if let Err(e) = uaccess::write(fds, &[a, b]) {
-        let mut t = ft.lock();
-        let _ = t.close(a);
-        let _ = t.close(b);
+        let (ca, cb) = {
+            let mut t = ft.lock();
+            (t.close(a), t.close(b))
+        };
+        drop(ca);
+        drop(cb);
         return Err(e);
     }
     Ok(0)

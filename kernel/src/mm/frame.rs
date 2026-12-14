@@ -648,5 +648,4 @@ pub fn stats() -> (usize, usize) {
     let b = BUDDY.lock();
     (b.npages, b.free_pages + n + ks)
 }
-#[allow(dead_code)]
 pub fn npages() -> usize { unsafe { NPAGES } }

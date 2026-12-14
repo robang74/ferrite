@@ -12,3 +12,5 @@ third_party/smoltcp/Cargo.lock
 *.ppm
 *.raw
 .DS_Store
+/bench/userland-gauntlet/cache/
+

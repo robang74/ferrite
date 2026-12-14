@@ -218,7 +218,9 @@ pub fn switch_to_kernel_mm() {
     }
     let kcr3 = paging::kernel_pml4();
     if (cpu::read_cr3() & ADDR_MASK) != kcr3 {
-        unsafe { cpu::write_cr3(kcr3 | paging::CR3_NOFLUSH) };
+        // CR3 bit 63 is reserved without CR4.PCIDE (including QEMU TCG).
+        let flags = if paging::has_pcid() { paging::CR3_NOFLUSH } else { 0 };
+        unsafe { cpu::write_cr3(kcr3 | flags) };
     }
     cpu::irq_restore(irq);
 }
@@ -228,7 +230,7 @@ impl Mm {
     /// CPUs currently running this `Mm`. Caller must have IRQs enabled (never hold
     /// an IRQ-disabling `SpinLock`).
     #[inline]
-    pub(super) fn shootdown_others(&self, start: u64, end: u64) {
+    pub fn shootdown_others(&self, start: u64, end: u64) {
         if smp::online_cpus() <= 1 { return }
         let new_gen = self.tlb_gen.fetch_add(1, Ordering::SeqCst) + 1;
         // Update this CPU's PCID gen cache so switching back won't spuriously flush.

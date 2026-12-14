@@ -66,7 +66,7 @@ pub struct PerCpu {
     #[cfg(feature = "lockdep")]
     pub atomic_depth: AtomicU32,  // active spinlock/rwlock nesting depth (debug/lockdep only)
     #[cfg(feature = "lockdep")]
-    pub lock_stack: [(u8, usize); 16], // (class_id, lock_addr) stack for lockdep DAG
+    pub lock_stack: [(u16, usize); 16], // (class_id, lock_addr) stack for lockdep DAG
     #[cfg(feature = "lockdep")]
     pub lock_depth: u8,
     pub pcid_gen: [u64; 64],      // direct-mapped (pcid << 48 | tlb_gen) cache for CR3_NOFLUSH

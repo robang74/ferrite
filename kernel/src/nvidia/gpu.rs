@@ -216,9 +216,11 @@ fn gpu_irq_handler(_vec: u8, ctx: usize) {
     };
     if need_bh != 0 {
         d.bh_pending.store(true, Ordering::Release);
-        d.bh_wq.wake_one();
-    } else if fault_cnt != 0 {
+    }
+    if fault_cnt != 0 {
         d.bh_unlocked_pending.store(true, Ordering::Release);
+    }
+    if need_bh != 0 || fault_cnt != 0 {
         d.bh_wq.wake_one();
     }
 }

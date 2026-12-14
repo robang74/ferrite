@@ -46,6 +46,11 @@ pub const EP_ISOCH_IN: u8 = 5;
 pub const EP_BULK_IN: u8 = 6;
 pub const EP_INTR_IN: u8 = 7;
 
+/// RW1CS Port Status Change bits in xHCI `PORTSC` (bits 17..=23: CSC, PEC, WRC, OCC, PRC, PLC, CEC).
+/// Per xHCI 1.2 §4.19.2, NO new Port Status Change Event is generated for a port while ANY of these remain set.
+pub const PORTSC_CHANGE_BITS: u32 =
+    (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23);
+
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Default)]
 struct Trb {
@@ -266,7 +271,7 @@ impl XhciInner {
         }
     }
 
-    fn poll_events_locked(&mut self) -> (Vec<(IntrCallback, u8, u8, Vec<u8>)>, Vec<(XferCallback, u8, u8, u64, u8, u32)>, Vec<u8>) {
+    fn poll_events_locked(&mut self, ack_irq: bool) -> (Vec<(IntrCallback, u8, u8, Vec<u8>)>, Vec<(XferCallback, u8, u8, u64, u8, u32)>, Vec<u8>) {
         let mut callbacks = Vec::new();
         let mut async_cbs = Vec::new();
         let mut port_events = Vec::new();
@@ -309,7 +314,7 @@ impl XhciInner {
                                 let slice = unsafe { core::slice::from_raw_parts(dma_va, got) };
                                 callbacks.push((cb, slot, dci, slice.to_vec()));
                             }
-                            // Re-arm immediately for continuous HID reports only when the
+                            // Re-arm immediately for continuous HID/hub reports only when the
                             // transfer succeeded (avoid IRQ storms on halted/errored endpoints).
                             self.arm_intr_trb(slot, dci, dma_pa, max_pkt);
                         }
@@ -331,9 +336,9 @@ impl XhciInner {
                 self.ev_cycle ^= 1;
             }
         }
-        if processed {
-            let erdp = self.ev_pa + (self.ev_deq as u64) * 16;
-            w64(self.rt + 0x20 + 0x18, erdp | (1 << 3)); // clear EHB
+        if processed || ack_irq {
+            // xHCI 1.2 §4.17.2: clear USBSTS.EINT and IMAN.IP BEFORE writing ERDP|EHB
+            // so clearing EHB re-arms the interrupter without racing against new events.
             let sts = r32(self.op + 0x04);
             if sts & (1 << 3) != 0 {
                 w32(self.op + 0x04, 1 << 3); // W1C EINT
@@ -342,6 +347,8 @@ impl XhciInner {
             if iman & 1 != 0 {
                 w32(self.rt + 0x20, iman | 1); // W1C IP, preserve IE
             }
+            let erdp = self.ev_pa + (self.ev_deq as u64) * 16;
+            w64(self.rt + 0x20 + 0x18, erdp | (1 << 3)); // clear EHB
         }
         (callbacks, async_cbs, port_events)
     }
@@ -373,7 +380,7 @@ impl Xhci {
     fn drain_events(&self) {
         let cbs = {
             let mut g = self.inner.lock();
-            g.poll_events_locked()
+            g.poll_events_locked(true)
         };
         self.dispatch_cbs(cbs);
         self.wq.wake_all();
@@ -387,7 +394,7 @@ impl Xhci {
         loop {
             let cbs = {
                 let mut g = self.inner.lock();
-                let cbs = g.poll_events_locked();
+                let cbs = g.poll_events_locked(false);
                 if g.cmd_res.done {
                     let r = (g.cmd_res.cc, g.cmd_res.slot);
                     g.cmd_res.done = false;
@@ -416,7 +423,7 @@ impl Xhci {
         loop {
             let cbs = {
                 let mut g = self.inner.lock();
-                let cbs = g.poll_events_locked();
+                let cbs = g.poll_events_locked(false);
                 if g.sync_res.done {
                     let r = (g.sync_res.cc, g.sync_res.residual);
                     g.sync_res.done = false;
@@ -447,6 +454,12 @@ impl Xhci {
 
     /// Check if root port `port` (1-based) has a connected device; power on if needed, reset, and return xHCI speed ID.
     pub fn probe_and_reset_port(&self, port: u8) -> Option<u8> {
+        self.reset_port(port, false)
+    }
+
+    /// Reset root port `port` (1-based). When `force_reset` is true, issues a fresh Port Reset (`PR=1`)
+    /// even if `PED` is already 1 (required when retrying enumeration after a failed `SET_ADDRESS`).
+    pub fn reset_port(&self, port: u8, force_reset: bool) -> Option<u8> {
         let portsc_addr = {
             let g = self.inner.lock();
             if port == 0 || port > g.max_ports { return None }
@@ -456,29 +469,46 @@ impl Xhci {
         // Ensure Port Power (PP, bit 9) is enabled on real hardware xHCI controllers
         if v & (1 << 9) == 0 {
             w32(portsc_addr, 1 << 9);
-            delay_us(20_000);
+            self.sleep_ms(20);
             v = r32(portsc_addr);
         }
-        if v & 1 == 0 { return None } // CCS == 0: nothing attached
-        // USB3 ports may already be enabled (PED=1) on connect
-        if v & 2 == 0 {
-            // Preserve PP (bit 9), write PR (bit 4) without touching RW1CS bits!
+        if v & 1 == 0 {
+            self.clear_port_change_bits(port);
+            return None; // CCS == 0: nothing attached
+        }
+        // USB3 ports may already be enabled (PED=1) on initial connect; force_reset forces a clean reset on retry.
+        if (v & 2 == 0) || force_reset {
+            // Preserve PP (bit 9), write PR (bit 4) without touching RW1CS bits or PED!
             w32(portsc_addr, (v & (1 << 9)) | (1 << 4));
-            let deadline = time::now() + 200_000_000; // 200 ms
+            let deadline = time::now() + 250_000_000; // 250 ms
             loop {
                 let cur = r32(portsc_addr);
+                if cur & 1 == 0 {
+                    // Device disconnected mid-reset
+                    self.clear_port_change_bits(port);
+                    return None;
+                }
                 if cur & (1 << 4) == 0 && cur & 2 != 0 {
-                    // Clear PRC (bit 21) and CSC (bit 17)
-                    w32(portsc_addr, (cur & (1 << 9)) | (1 << 21) | (1 << 17));
+                    // Clear ALL RW1CS status change bits (17..=23) so future EV_PORT_STATUS
+                    // events on this port are never suppressed (xHCI 1.2 §4.19.2).
+                    w32(portsc_addr, (cur & (1 << 9)) | (cur & PORTSC_CHANGE_BITS));
                     break;
                 }
-                if time::now() >= deadline { return None }
-                delay_us(500);
+                if time::now() >= deadline {
+                    self.clear_port_change_bits(port);
+                    return None;
+                }
+                self.sleep_ms(1);
             }
+        } else {
+            self.clear_port_change_bits(port);
         }
-        delay_us(15_000); // 15 ms USB recovery
+        self.sleep_ms(25); // >= 20 ms USB reset recovery (TRSTRCY) for slower USB 2.0 audio MCUs
         let cur = r32(portsc_addr);
-        if cur & 2 == 0 { return None }
+        if cur & PORTSC_CHANGE_BITS != 0 {
+            w32(portsc_addr, (cur & (1 << 9)) | (cur & PORTSC_CHANGE_BITS));
+        }
+        if cur & 1 == 0 || cur & 2 == 0 { return None }
         let speed = ((cur >> 10) & 0xf) as u8;
         Some(speed)
     }
@@ -491,8 +521,17 @@ impl Xhci {
             g.cmd_ring.push(0, 0, TRB_ENABLE_SLOT << 10);
             g.ring_db(0, 0);
         }
-        let (cc, slot) = self.wait_cmd(500)?;
-        if cc == CC_SUCCESS && slot > 0 { Some(slot) } else { None }
+        match self.wait_cmd(500) {
+            Some((CC_SUCCESS, slot)) if slot > 0 => Some(slot),
+            Some((cc, slot)) => {
+                crate::println!("xhci: ENABLE_SLOT failed (cc={}, slot={})", cc, slot);
+                None
+            }
+            None => {
+                crate::println!("xhci: ENABLE_SLOT timed out");
+                None
+            }
+        }
     }
 
     pub fn port_status(&self, port: u8) -> u32 {
@@ -508,27 +547,53 @@ impl Xhci {
             g.op + 0x400 + ((port as u64 - 1) * 0x10)
         };
         let cur = r32(addr);
-        // Preserve PP (bit 9), write 1 to RW1CS status change bits 17..23
-        let w1c = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23);
-        w32(addr, (cur & (1 << 9)) | (cur & w1c));
+        // Preserve PP (bit 9), write 1 to all RW1CS status change bits 17..=23
+        if cur & PORTSC_CHANGE_BITS != 0 {
+            w32(addr, (cur & (1 << 9)) | (cur & PORTSC_CHANGE_BITS));
+        }
     }
 
-    /// Tear down active endpoints and issue `DISABLE_SLOT` for a hot-unplugged USB device.
+    /// Tear down active endpoints and issue `DISABLE_SLOT` for a hot-unplugged USB device,
+    /// then clear DCBAA[slot] and free the slot's DMA pages.
     pub fn disable_slot(&self, slot: u8) {
         if slot == 0 { return; }
         let _cl = self.cmd_lock.lock();
+        let mut intr_dma_pas: Vec<u64> = Vec::new();
         {
             let mut g = self.inner.lock();
-            g.intr_eps.retain(|e| e.slot != slot);
-            g.async_eps.retain(|e| e.slot != slot);
-            if (slot as usize) < g.slots.len() {
-                g.slots[slot as usize] = None;
+            let mut i = 0;
+            while i < g.intr_eps.len() {
+                if g.intr_eps[i].slot == slot {
+                    intr_dma_pas.push(g.intr_eps.swap_remove(i).dma_pa);
+                } else {
+                    i += 1;
+                }
             }
+            g.async_eps.retain(|e| e.slot != slot);
             g.cmd_res.done = false;
             g.cmd_ring.push(0, 0, ((slot as u32) << 24) | (TRB_DISABLE_SLOT << 10));
             g.ring_db(0, 0);
         }
         let _ = self.wait_cmd(500);
+        let old_state = {
+            let mut g = self.inner.lock();
+            unsafe { core::ptr::write_volatile(g.dcbaa_va.add(slot as usize), 0); }
+            if (slot as usize) < g.slots.len() {
+                g.slots[slot as usize].take()
+            } else {
+                None
+            }
+        };
+        for pa in intr_dma_pas {
+            if pa != 0 { frame::put((pa >> 12) as usize); }
+        }
+        if let Some(st) = old_state {
+            if st.out_ctx_pa != 0 { frame::put((st.out_ctx_pa >> 12) as usize); }
+            if st.in_ctx_pa != 0 { frame::put((st.in_ctx_pa >> 12) as usize); }
+            for ring in st.rings.into_iter().flatten() {
+                if ring.pa != 0 { frame::put((ring.pa >> 12) as usize); }
+            }
+        }
     }
 
     /// Address a root or hub-downstream USB device (with xHCI Route String + TT Hub Slot/Port).
@@ -604,7 +669,23 @@ impl Xhci {
             g.cmd_ring.push(in_pa, 0, (TRB_ADDRESS_DEV << 10) | ((slot as u32) << 24));
             g.ring_db(0, 0);
         }
-        matches!(self.wait_cmd(500), Some((CC_SUCCESS, _)))
+        match self.wait_cmd(500) {
+            Some((CC_SUCCESS, _)) => true,
+            Some((cc, _)) => {
+                crate::println!(
+                    "xhci: ADDRESS_DEVICE failed (slot={}, port={}, route={:#x}, speed={}, cc={})",
+                    slot, root_port, route_string, speed, cc
+                );
+                false
+            }
+            None => {
+                crate::println!(
+                    "xhci: ADDRESS_DEVICE timed out (slot={}, port={}, route={:#x}, speed={})",
+                    slot, root_port, route_string, speed
+                );
+                false
+            }
+        }
     }
 
     /// Mark an addressed slot as an external USB Hub in its xHCI Slot Context (xHCI 4.6.6).
@@ -636,7 +717,16 @@ impl Xhci {
         matches!(self.wait_cmd(500), Some((CC_SUCCESS, _)))
     }
 
-    pub fn sleep_ms(&self, ms: u64) { delay_us(ms * 1000); }
+    pub fn sleep_ms(&self, ms: u64) {
+        if ms == 0 { return; }
+        if cpu::irqs_enabled() && crate::task::kthread::ready() && crate::task::current().tid != 0 {
+            let deadline = time::now().saturating_add(ms.saturating_mul(1_000_000));
+            let wq = WaitQueue::new();
+            let _ = crate::task::wait::wait_uninterruptible_until(&[&wq], deadline, || -> Option<()> { None });
+        } else {
+            delay_us(ms * 1000);
+        }
+    }
 
     pub fn update_ep0_mps(&self, slot: u8, mps: u16) -> bool {
         let _cl = self.cmd_lock.lock();

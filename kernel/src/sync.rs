@@ -93,21 +93,22 @@ mod lockdep {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use crate::arch::{cpu, gdt, smp};
 
-    const MAX_CLASSES: usize = 128;
-    const CLASS_UNTRACKED: u8 = 0x7f;
-    const READ_BIT: u8 = 0x80;
-    const CLASS_MASK: u8 = 0x7f;
+    const MAX_CLASSES: usize = 256;
+    const CLASS_UNTRACKED: u16 = 0x7fff;
+    const READ_BIT: u16 = 0x8000;
+    const CLASS_MASK: u16 = 0x7fff;
 
     struct GraphInner {
         names: [&'static str; MAX_CLASSES],
         /// Directed lock-order adjacency bitmask: bit `b` set in `edges[a]` means
         /// a lock of class `a` was held while acquiring a lock of class `b`.
-        edges: [u128; MAX_CLASSES],
+        edges: [[u64; 4]; MAX_CLASSES],
     }
 
     struct Graph {
         lock: AtomicBool,
         count: AtomicUsize,
+        overflow_warned: AtomicBool,
         inner: UnsafeCell<GraphInner>,
     }
     unsafe impl Sync for Graph {}
@@ -115,9 +116,10 @@ mod lockdep {
     static GRAPH: Graph = Graph {
         lock: AtomicBool::new(false),
         count: AtomicUsize::new(0),
+        overflow_warned: AtomicBool::new(false),
         inner: UnsafeCell::new(GraphInner {
             names: [""; MAX_CLASSES],
-            edges: [0u128; MAX_CLASSES],
+            edges: [[0u64; 4]; MAX_CLASSES],
         }),
     };
 
@@ -135,15 +137,18 @@ mod lockdep {
 
     /// Skip low-level infrastructure locks (allocator, serial, klog, wait queues)
     /// and generic primitives where unrelated subsystems share the same inner type.
+    /// Note: do NOT filter on `"alloc"` — `alloc::vec::Vec<ferrite::...>` and
+    /// `alloc::collections::BTreeMap<..., ferrite::...>` wrap ~88 core kernel locks!
     fn is_tracked_class(name: &'static str) -> bool {
         if !name.contains("ferrite::") { return false }
         if name.contains("klog")
             || name.contains("serial")
             || name.contains("fbcon")
             || name.contains("console")
-            || name.contains("alloc")
-            || name.contains("heap")
-            || name.contains("frame")
+            || name.contains("mm::heap")
+            || name.contains("mm::frame")
+            || name.contains("mm::slab")
+            || name.contains("Allocator")
             || name.contains("WaitQueue")
             || name.contains("Waiter")
             || name.contains("Slab")
@@ -153,49 +158,71 @@ mod lockdep {
         true
     }
 
-    fn class_id_for(name: &'static str) -> u8 {
+    fn class_id_for(name: &'static str) -> u16 {
         if !is_tracked_class(name) { return CLASS_UNTRACKED }
         graph_lock();
-        let id = unsafe {
+        let (id, overflowed) = unsafe {
             let inner = &mut *GRAPH.inner.get();
             let n = GRAPH.count.load(Ordering::Relaxed);
             let mut found = None;
             for i in 0..n {
                 if inner.names[i] == name {
-                    found = Some(i as u8);
+                    found = Some(i as u16);
                     break;
                 }
             }
             if let Some(i) = found {
-                i
-            } else if n < MAX_CLASSES - 1 {
+                (i, false)
+            } else if n < MAX_CLASSES {
                 inner.names[n] = name;
                 GRAPH.count.store(n + 1, Ordering::Relaxed);
-                n as u8
+                (n as u16, false)
             } else {
-                CLASS_UNTRACKED
+                (CLASS_UNTRACKED, !GRAPH.overflow_warned.swap(true, Ordering::Relaxed))
             }
         };
         graph_unlock();
+        if overflowed {
+            crate::println!("lockdep: WARNING MAX_CLASSES ({}) exceeded; further classes untracked", MAX_CLASSES);
+        }
         id
+    }
+
+    #[inline]
+    fn bit_is_set(bits: &[u64; 4], idx: usize) -> bool {
+        (bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+    #[inline]
+    fn bit_set(bits: &mut [u64; 4], idx: usize) {
+        bits[idx >> 6] |= 1u64 << (idx & 63);
     }
 
     /// Returns true if `target` is reachable from `start` in `GRAPH.edges`.
     fn reachable(inner: &GraphInner, start: usize, target: usize) -> bool {
-        let mut visited: u128 = 1u128 << start;
-        let mut frontier: u128 = inner.edges[start];
-        while frontier != 0 {
-            if (frontier & (1u128 << target)) != 0 {
+        let mut visited = [0u64; 4];
+        bit_set(&mut visited, start);
+        let mut frontier = inner.edges[start];
+        loop {
+            if bit_is_set(&frontier, target) {
                 return true;
             }
-            let next_bit = frontier.trailing_zeros() as usize;
-            frontier &= !(1u128 << next_bit);
-            if (visited & (1u128 << next_bit)) == 0 {
-                visited |= 1u128 << next_bit;
-                frontier |= inner.edges[next_bit] & !visited;
+            let mut next_bit = None;
+            for w in 0..4 {
+                if frontier[w] != 0 {
+                    let b = frontier[w].trailing_zeros() as usize;
+                    frontier[w] &= !(1u64 << b);
+                    next_bit = Some((w << 6) | b);
+                    break;
+                }
+            }
+            let Some(nb) = next_bit else { return false };
+            if !bit_is_set(&visited, nb) {
+                bit_set(&mut visited, nb);
+                for w in 0..4 {
+                    frontier[w] |= inner.edges[nb][w] & !visited[w];
+                }
             }
         }
-        false
     }
 
     #[cold]
@@ -240,7 +267,7 @@ mod lockdep {
         }
     }
 
-    pub fn lock_enter(name: &'static str, addr: usize, is_read: bool) {
+    pub fn lock_enter(name: &'static str, addr: usize, is_read: bool, check_order: bool) {
         if !gdt::gs_ready() { return }
         let irq = cpu::irq_save();
         let pc = gdt::percpu();
@@ -266,9 +293,9 @@ mod lockdep {
             }
         }
         // 2. Check & record directed edges (held_class -> cid) in lock order DAG.
-        // Only record edges in task context (outside hardware IRQs, which run
-        // asynchronously on top of arbitrary non-IRQ locks).
-        if cid != CLASS_UNTRACKED && !gdt::in_irq() && depth > 0 {
+        // Only record edges on blocking acquisitions in task context (`try_lock` cannot
+        // participate in an AB-BA deadlock, and IRQs run asynchronously).
+        if check_order && cid != CLASS_UNTRACKED && !gdt::in_irq() && depth > 0 {
             let mut inversion: Option<&'static str> = None;
             graph_lock();
             unsafe {
@@ -276,13 +303,12 @@ mod lockdep {
                 for i in 0..depth {
                     let prev_cid = pc.lock_stack[i].0 & CLASS_MASK;
                     if prev_cid == CLASS_UNTRACKED || prev_cid == cid { continue }
-                    let edge_bit = 1u128 << (cid as usize);
-                    if (inner.edges[prev_cid as usize] & edge_bit) == 0 {
+                    if !bit_is_set(&inner.edges[prev_cid as usize], cid as usize) {
                         if reachable(inner, cid as usize, prev_cid as usize) {
                             inversion = Some(inner.names[prev_cid as usize]);
                             break;
                         }
-                        inner.edges[prev_cid as usize] |= edge_bit;
+                        bit_set(&mut inner.edges[prev_cid as usize], cid as usize);
                     }
                 }
             }
@@ -351,7 +377,7 @@ impl<T: ?Sized> SpinLock<T> {
     pub fn lock(&self) -> SpinGuard<'_, T> {
         let irq = cpu::irq_save();
         #[cfg(feature = "lockdep")]
-        lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, false);
+        lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, false, true);
         if self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             let mut spins = 0u32;
             let mut start_tsc = 0u64;
@@ -372,7 +398,7 @@ impl<T: ?Sized> SpinLock<T> {
         if self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             self.holder.store(crate::arch::gdt::cpu_id_safe(), Ordering::Relaxed);
             #[cfg(feature = "lockdep")]
-            lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, false);
+            lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, false, false);
             Some(SpinGuard { lock: self, irq })
         } else { cpu::irq_restore(irq); None }
     }
@@ -429,7 +455,7 @@ impl<T: ?Sized> RawSpinLock<T> {
         #[cfg(debug_assertions)]
         check_not_in_irq();
         #[cfg(feature = "lockdep")]
-        lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, false);
+        lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, false, true);
         if self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             let mut spins = 0u32;
             let mut start_tsc = 0u64;
@@ -499,7 +525,7 @@ impl<T: ?Sized> RawRwLock<T> {
         #[cfg(debug_assertions)]
         check_not_in_irq();
         #[cfg(feature = "lockdep")]
-        lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, true);
+        lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, true, true);
         let s = self.state.load(Ordering::Relaxed);
         if s >= 0 && self.state.compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             return RawRwReadGuard { lock: self };
@@ -521,7 +547,7 @@ impl<T: ?Sized> RawRwLock<T> {
         #[cfg(debug_assertions)]
         check_not_in_irq();
         #[cfg(feature = "lockdep")]
-        lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, false);
+        lockdep::lock_enter(core::any::type_name::<T>(), self as *const Self as *const () as usize, false, true);
         if self.state.compare_exchange_weak(0, -1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             self.writer.store(crate::arch::gdt::cpu_id_safe(), Ordering::Relaxed);
             return RawRwWriteGuard { lock: self };
