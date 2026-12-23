@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# (c) 2026, Roberto A. Foglietta <roberto.foglietta@gmail.com>, MIT license
+# (c) 2026, Roberto A. Foglietta <roberto.foglietta@gmail.com>, GPLv3 license
 #
 # Build a small initramfs suitable for booting w/ Ferrite
 # Configuration imported from github.com/robang74/uchaosys
@@ -13,12 +13,25 @@ if [[ $# -ne 1 ]]; then
   exit 2
 fi
 
-bbx=${bbx:-/bin/busybox}
+output=$(realpath -m "$1")
+mkdir -p "$(dirname "$output")"
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+
+bbx="$root/bin/busybox"
+# install -m 0755 -s "$bbx" "$root/$bbx"
+# replace and check the new busybox file
+rm -f "$bbx"; mkdir -p $(dirname "$bbx")
+url="github.com/robang74/busybox-zig/releases/download"
+ver="1_38_0/busybox-x86_64-linux-musl-1.38.0.tar.gz"
+wget "https://${url}/${ver}" -O-| tar -xzvf - -C "$root/bin"
+
 if [[ ! -x "$bbx" ]]; then
-  echo "bbx not found at $bbx (install busybox-static or set busybox)" >&2
+  echo "busybox not found at $bbx" >&2
   exit 1
 fi
 
+# Arch mismatch can kick in here (ferrite is x86)
 for applet in init sh mount; do
   if ! "$bbx" --list | grep -Fxq "$applet"; then
     echo "busybox must include the '$applet' applet" >&2
@@ -26,10 +39,8 @@ for applet in init sh mount; do
   fi
 done
 
-output=$(realpath -m "$1")
-mkdir -p "$(dirname "$output")"
-root=$(mktemp -d)
-trap 'rm -rf "$root"' EXIT
+# once installed and checked, properly refer to it
+bbx="/bin/busybox"
 
 # Directories the system expect to have
 mkdir -p "$root"/{bin,dev,etc,proc,root,sys,tmp,usr/bin}
@@ -65,7 +76,6 @@ _____ |    |___ |  \ |  \ |  |  |___ _____
 " >"$root"/etc/issue
 
 # These are regular executable files, not symlinks or shebang scripts.
-install -m 0755 -s "$bbx" "$root/$bbx"
 install -m 0755 scripts/cpio/init "$root/init"
 ln -sf $bbx "$root/linuxrc"
 ln -sf $bbx "$root/bin/ash"
